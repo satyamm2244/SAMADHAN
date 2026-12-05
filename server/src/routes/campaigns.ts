@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import {
   createCampaignSchema,
@@ -12,6 +13,41 @@ import { SesEmailAdapter } from '../integrations/email/sesAdapter.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { validateBody } from '../middleware/validate.js';
+
+export function signUnsubscribeToken(
+  organizationId: string,
+  email: string,
+  secret: string,
+): string {
+  const payload = Buffer.from(
+    JSON.stringify({ orgId: organizationId, email: email.trim().toLowerCase() }),
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+export function verifyUnsubscribeToken(
+  token: string,
+  secret: string,
+): { orgId: string; email: string } | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [payload, sig] = parts;
+  const expected = crypto.createHmac('sha256', secret).update(payload).digest('base64url');
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      orgId?: string;
+      email?: string;
+    };
+    if (!parsed.orgId || !parsed.email) return null;
+    return { orgId: parsed.orgId, email: parsed.email };
+  } catch {
+    return null;
+  }
+}
 
 export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
   const router = Router();
@@ -129,22 +165,6 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
     async (req: AuthenticatedRequest, res, next) => {
       try {
-        const detail = store.getCampaignDetail(req.user!.organizationId, String(req.params.id));
-        if (!detail) {
-          res.status(404).json({ error: 'Campaign not found.' });
-          return;
-        }
-
-        const { campaign, recipients } = detail;
-        if (campaign.status !== 'approved') {
-          res.status(400).json({
-            error:
-              'Campaign must be explicitly reviewed and approved before sending.',
-            code: 'CAMPAIGN_APPROVAL_REQUIRED',
-          });
-          return;
-        }
-
         const activeAdapter =
           config.emailProvider === 'resend'
             ? resendAdapter
@@ -153,6 +173,19 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
               : null;
 
         if (!activeAdapter || !activeAdapter.isConfigured()) {
+          // Verify existence/approval first so unapproved campaigns still return approval required
+          const detail = store.getCampaignDetail(req.user!.organizationId, String(req.params.id));
+          if (!detail) {
+            res.status(404).json({ error: 'Campaign not found.' });
+            return;
+          }
+          if (detail.campaign.status !== 'approved') {
+            res.status(400).json({
+              error: 'Campaign must be explicitly reviewed and approved before sending.',
+              code: 'CAMPAIGN_APPROVAL_REQUIRED',
+            });
+            return;
+          }
           res.status(422).json({
             error:
               'Email delivery provider is not connected. Configure EMAIL_PROVIDER (resend or ses) and provider credentials on the server before dispatching campaigns.',
@@ -161,26 +194,52 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
           return;
         }
 
-        const pendingRecipients = recipients.filter((r) => r.status === 'pending');
+        const { campaign, pendingRecipients } = store.beginCampaignDispatch(
+          req.user!.organizationId,
+          String(req.params.id),
+        );
+
         if (pendingRecipients.length === 0) {
+          store.revertCampaignDispatchLock(req.user!.organizationId, campaign.id);
           res.status(400).json({
             error: 'No eligible non-suppressed pending recipients in this campaign.',
           });
           return;
         }
 
-        const results: Array<{ recipientId: string; success: boolean; error?: string }> = [];
+        const results: Array<{
+          recipientId: string;
+          success: boolean;
+          suppressed?: boolean;
+          error?: string;
+        }> = [];
+
         for (const rec of pendingRecipients) {
+          // Re-verify live unsubscribe suppression immediately before dispatching each recipient
+          if (store.isEmailUnsubscribed(req.user!.organizationId, rec.email)) {
+            results.push({
+              recipientId: rec.id,
+              success: false,
+              suppressed: true,
+              error: 'Suppressed by live unsubscribe record prior to dispatch',
+            });
+            continue;
+          }
+
+          const unsubToken = signUnsubscribeToken(
+            req.user!.organizationId,
+            rec.email,
+            config.jwtSecret,
+          );
+          const unsubscribeUrl = `${config.corsOrigins[0] || ''}/api/public/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+
           const personalizedSubject = campaign.subject
             .replace(/\{\{business_name\}\}/g, rec.businessName)
             .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '');
           const personalizedBody = campaign.bodyTemplate
             .replace(/\{\{business_name\}\}/g, rec.businessName)
             .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '')
-            .replace(
-              /\{\{unsubscribe_url\}\}/g,
-              `${config.corsOrigins[0] || ''}/campaigns?unsubscribe=${encodeURIComponent(rec.email)}`,
-            );
+            .replace(/\{\{unsubscribe_url\}\}/g, unsubscribeUrl);
 
           const sendResult = await activeAdapter.send({
             to: rec.email,

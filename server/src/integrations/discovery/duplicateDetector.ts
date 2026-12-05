@@ -3,9 +3,19 @@ import type { Business } from '@samadhan/shared';
 export function normalizeBusinessText(value: string): string {
   return value
     .toLowerCase()
+    .replace(/\b(rd)\b/g, 'road')
+    .replace(/\b(st)\b/g, 'street')
+    .replace(/\b(ft)\b/g, 'feet')
+    .replace(/\b(ave)\b/g, 'avenue')
+    .replace(/\b(blk)\b/g, 'block')
     .replace(/[^a-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+function extractUnitTokens(address: string): string[] {
+  const matches = address.toLowerCase().match(/(?:unit|suite|shop|floor|stall|plot)\s*[#-]?\s*[a-z0-9-]+/g);
+  return matches ? matches.map((m) => m.replace(/\s+/g, ' ').trim()) : [];
 }
 
 export function haversineDistanceKm(
@@ -43,6 +53,7 @@ export interface DuplicateMatchResult {
 /**
  * Checks whether a newly discovered or submitted business matches an existing record
  * within the same organization using normalized name, city, address, and proximity.
+ * Preserves separate suite/unit/shop locations at the same mall coordinates.
  */
 export function detectDuplicateBusiness(
   candidate: DuplicateCandidateInput,
@@ -51,15 +62,23 @@ export function detectDuplicateBusiness(
   const normName = normalizeBusinessText(candidate.name);
   const normAddress = normalizeBusinessText(candidate.address);
   const normCity = normalizeBusinessText(candidate.city);
+  const candidateUnits = extractUnitTokens(candidate.address);
 
   for (const existing of existingBusinesses) {
     if (existing.organizationId !== candidate.organizationId) continue;
 
-    const existingName = existing.normalizedName || normalizeBusinessText(existing.name);
+    const existingName = normalizeBusinessText(existing.name);
     const existingAddress = normalizeBusinessText(existing.address);
     const existingCity = normalizeBusinessText(existing.city);
 
-    if (existingName === normName && existingCity === normCity && existingAddress === normAddress) {
+    if (
+      normName &&
+      normAddress &&
+      normCity &&
+      existingName === normName &&
+      existingCity === normCity &&
+      existingAddress === normAddress
+    ) {
       return {
         isDuplicate: true,
         reason: 'Exact normalized name, city, and address match',
@@ -68,12 +87,23 @@ export function detectDuplicateBusiness(
     }
 
     if (
+      normName &&
       existingName === normName &&
       candidate.latitude != null &&
       candidate.longitude != null &&
       existing.latitude != null &&
       existing.longitude != null
     ) {
+      const existingUnits = extractUnitTokens(existing.address);
+      if (
+        candidateUnits.length > 0 &&
+        existingUnits.length > 0 &&
+        candidateUnits.join(',') !== existingUnits.join(',')
+      ) {
+        // Different unit/suite/shop numbers inside the same complex are distinct branches
+        continue;
+      }
+
       const distanceKm = haversineDistanceKm(
         candidate.latitude,
         candidate.longitude,

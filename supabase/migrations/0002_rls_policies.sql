@@ -51,7 +51,7 @@ ALTER TABLE public.notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.activity_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.unsubscribe_records ENABLE ROW LEVEL SECURITY;
 
--- Profiles: users can view/update own profile; super admins & org admins can view org profiles
+-- Profiles: users can view/insert/update own profile without self-escalating is_super_admin
 CREATE POLICY "profiles_select_own_or_org" ON public.profiles
   FOR SELECT USING (
     id = auth.uid()
@@ -63,29 +63,53 @@ CREATE POLICY "profiles_select_own_or_org" ON public.profiles
     )
   );
 
-CREATE POLICY "profiles_update_own" ON public.profiles
-  FOR UPDATE USING (id = auth.uid());
+CREATE POLICY "profiles_insert_own" ON public.profiles
+  FOR INSERT WITH CHECK (
+    id = auth.uid() AND is_super_admin = FALSE
+  );
 
--- Organizations: visible only to members or super admin
+CREATE POLICY "profiles_update_own" ON public.profiles
+  FOR UPDATE USING (id = auth.uid() OR public.is_super_admin(auth.uid()))
+  WITH CHECK (
+    public.is_super_admin(auth.uid())
+    OR (id = auth.uid() AND is_super_admin = FALSE)
+  );
+
+-- Organizations: visible only to active members or super admin; managed by super admin
 CREATE POLICY "orgs_select_member" ON public.organizations
   FOR SELECT USING (public.is_org_member(auth.uid(), id));
 
 CREATE POLICY "orgs_manage_super_admin" ON public.organizations
-  FOR ALL USING (public.is_super_admin(auth.uid()));
+  FOR ALL USING (public.is_super_admin(auth.uid()))
+  WITH CHECK (public.is_super_admin(auth.uid()));
 
--- Organization members
+-- Organization members: only organization_admin / super_admin may grant/change roles; sales_manager may only update areas
 CREATE POLICY "org_members_select" ON public.organization_members
   FOR SELECT USING (public.is_org_member(auth.uid(), organization_id));
 
-CREATE POLICY "org_members_manage_admin" ON public.organization_members
-  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
+CREATE POLICY "org_members_insert_admin" ON public.organization_members
+  FOR INSERT WITH CHECK (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin'])
+    AND role_key IN ('organization_admin', 'sales_manager', 'field_agent')
+  );
+
+CREATE POLICY "org_members_update_admin" ON public.organization_members
+  FOR UPDATE USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin']))
+  WITH CHECK (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin'])
+    AND (public.is_super_admin(auth.uid()) OR role_key <> 'super_admin')
+  );
+
+CREATE POLICY "org_members_delete_admin" ON public.organization_members
+  FOR DELETE USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin']));
 
 -- Field agents
 CREATE POLICY "field_agents_select" ON public.field_agents
   FOR SELECT USING (public.is_org_member(auth.uid(), organization_id));
 
 CREATE POLICY "field_agents_manage" ON public.field_agents
-  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
+  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']))
+  WITH CHECK (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
 
 -- Business categories (global categories readable by authenticated users; custom categories org-scoped)
 CREATE POLICY "business_categories_select" ON public.business_categories
@@ -94,44 +118,74 @@ CREATE POLICY "business_categories_select" ON public.business_categories
 CREATE POLICY "business_categories_insert_org" ON public.business_categories
   FOR INSERT WITH CHECK (organization_id IS NOT NULL AND public.is_org_member(auth.uid(), organization_id));
 
--- Tenant-isolated tables (Businesses, Monitored Areas, Discovery Events, Leads, Visits, Routes, Campaigns, Notifications, Logs, Unsubscribes)
+-- Businesses: strict org isolation
 CREATE POLICY "businesses_org_isolation" ON public.businesses
   FOR ALL USING (public.is_org_member(auth.uid(), organization_id))
   WITH CHECK (public.is_org_member(auth.uid(), organization_id));
 
+-- Monitored areas
 CREATE POLICY "monitored_areas_select" ON public.monitored_areas
   FOR SELECT USING (public.is_org_member(auth.uid(), organization_id));
 
 CREATE POLICY "monitored_areas_manage" ON public.monitored_areas
-  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
+  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']))
+  WITH CHECK (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
 
+-- Discovery events: append-only for members via backend/service role, readable within org
 CREATE POLICY "discovery_events_org_isolation" ON public.discovery_events
   FOR SELECT USING (public.is_org_member(auth.uid(), organization_id));
 
--- Leads: Field agents see assigned leads; managers/admins see all org leads
+-- Leads: Field agents see & update status/notes only on their own assigned leads (cannot reassign or delete)
 CREATE POLICY "leads_select_scoped" ON public.leads
   FOR SELECT USING (
     public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
     OR (public.is_org_member(auth.uid(), organization_id) AND assigned_agent_id = auth.uid())
   );
 
-CREATE POLICY "leads_modify_org" ON public.leads
-  FOR ALL USING (
+CREATE POLICY "leads_insert_scoped" ON public.leads
+  FOR INSERT WITH CHECK (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
+    OR (
+      public.is_org_member(auth.uid(), organization_id)
+      AND (assigned_agent_id IS NULL OR assigned_agent_id = auth.uid())
+    )
+  );
+
+CREATE POLICY "leads_update_scoped" ON public.leads
+  FOR UPDATE USING (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
+    OR (public.is_org_member(auth.uid(), organization_id) AND assigned_agent_id = auth.uid())
+  )
+  WITH CHECK (
     public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
     OR (public.is_org_member(auth.uid(), organization_id) AND assigned_agent_id = auth.uid())
   );
 
+CREATE POLICY "leads_delete_admin" ON public.leads
+  FOR DELETE USING (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
+  );
+
 CREATE POLICY "lead_assignments_org" ON public.lead_assignments
-  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
+  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']))
+  WITH CHECK (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
 
 CREATE POLICY "visits_org_scoped" ON public.visits
   FOR ALL USING (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
+    OR (public.is_org_member(auth.uid(), organization_id) AND agent_id = auth.uid())
+  )
+  WITH CHECK (
     public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
     OR (public.is_org_member(auth.uid(), organization_id) AND agent_id = auth.uid())
   );
 
 CREATE POLICY "route_plans_org_scoped" ON public.route_plans
   FOR ALL USING (
+    public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
+    OR (public.is_org_member(auth.uid(), organization_id) AND agent_id = auth.uid())
+  )
+  WITH CHECK (
     public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager'])
     OR (public.is_org_member(auth.uid(), organization_id) AND agent_id = auth.uid())
   );
@@ -146,13 +200,25 @@ CREATE POLICY "route_stops_org_scoped" ON public.route_stops
           OR (public.is_org_member(auth.uid(), rp.organization_id) AND rp.agent_id = auth.uid())
         )
     )
+  )
+  WITH CHECK (
+    EXISTS (
+      SELECT 1 FROM public.route_plans rp
+      WHERE rp.id = route_plan_id
+        AND (
+          public.has_org_role(auth.uid(), rp.organization_id, ARRAY['organization_admin', 'sales_manager'])
+          OR (public.is_org_member(auth.uid(), rp.organization_id) AND rp.agent_id = auth.uid())
+        )
+    )
   );
 
 CREATE POLICY "email_campaigns_org" ON public.email_campaigns
-  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
+  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']))
+  WITH CHECK (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
 
 CREATE POLICY "email_recipients_org" ON public.email_recipients
-  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
+  FOR ALL USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']))
+  WITH CHECK (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
 
 CREATE POLICY "email_events_org" ON public.email_events
   FOR SELECT USING (public.has_org_role(auth.uid(), organization_id, ARRAY['organization_admin', 'sales_manager']));
@@ -161,10 +227,15 @@ CREATE POLICY "notifications_org_user" ON public.notifications
   FOR ALL USING (
     public.is_org_member(auth.uid(), organization_id)
     AND (user_id IS NULL OR user_id = auth.uid())
+  )
+  WITH CHECK (
+    public.is_org_member(auth.uid(), organization_id)
+    AND (user_id IS NULL OR user_id = auth.uid())
   );
 
 CREATE POLICY "activity_logs_org_select" ON public.activity_logs
   FOR SELECT USING (public.is_org_member(auth.uid(), organization_id));
 
 CREATE POLICY "unsubscribe_records_org" ON public.unsubscribe_records
-  FOR ALL USING (public.is_org_member(auth.uid(), organization_id));
+  FOR ALL USING (public.is_org_member(auth.uid(), organization_id))
+  WITH CHECK (public.is_org_member(auth.uid(), organization_id));

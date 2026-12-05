@@ -19,7 +19,7 @@ interface GooglePlaceResult {
 
 /**
  * Integrates with Google Places API (New Text Search) when GOOGLE_PLACES_API_KEY is configured.
- * Never fabricates results when unconfigured.
+ * Never fabricates results when unconfigured and never auto-promotes online listings to physically confirmed.
  */
 export class GooglePlacesAdapter implements DiscoverySourceAdapter {
   readonly key = 'google_places';
@@ -56,19 +56,42 @@ export class GooglePlacesAdapter implements DiscoverySourceAdapter {
         .join(', ');
       const textQuery = `${category} in ${locationText}`;
 
-      const response = await fetch('https://places.googleapis.com/v1/places:searchText', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': this.apiKey,
-          'X-Goog-FieldMask':
-            'places.id,places.displayName,places.formattedAddress,places.location,places.nationalPhoneNumber,places.websiteUri,places.googleMapsUri,places.primaryTypeDisplayName,places.businessStatus',
-        },
-        body: JSON.stringify({
-          textQuery,
-          maxResultCount: 10,
-        }),
-      });
+      let response: Response;
+      try {
+        response = await fetch('https://places.googleapis.com/v1/places:searchText', {
+          method: 'POST',
+          signal: AbortSignal.timeout(10000),
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Goog-Api-Key': this.apiKey,
+            'X-Goog-FieldMask':
+              'places.id,places.displayName,places.formattedAddress,places.location,places.nationalPhoneNumber,places.websiteUri,places.googleMapsUri,places.primaryTypeDisplayName,places.businessStatus',
+          },
+          body: JSON.stringify({
+            textQuery,
+            maxResultCount: 10,
+          }),
+        });
+      } catch (err) {
+        return {
+          adapterKey: this.key,
+          adapterName: this.name,
+          configured: true,
+          statusMessage: `Google Places network/timeout error: ${err instanceof Error ? err.message : 'Request failed'}`,
+          candidates,
+        };
+      }
+
+      if (response.status === 429) {
+        return {
+          adapterKey: this.key,
+          adapterName: this.name,
+          configured: true,
+          statusMessage:
+            'Google Places API quota or rate limit reached (HTTP 429). Retry after quota resets.',
+          candidates,
+        };
+      }
 
       if (!response.ok) {
         const errText = await response.text();
@@ -90,7 +113,10 @@ export class GooglePlacesAdapter implements DiscoverySourceAdapter {
         const isOperational = place.businessStatus === 'OPERATIONAL';
         candidates.push({
           name,
-          category: category === 'businesses' ? place.primaryTypeDisplayName?.text || 'General Business' : category,
+          category:
+            category === 'businesses'
+              ? place.primaryTypeDisplayName?.text || 'General Business'
+              : category,
           isCustomCategory: false,
           address,
           locality: query.locality || '',
@@ -110,10 +136,11 @@ export class GooglePlacesAdapter implements DiscoverySourceAdapter {
           sourceName: this.name,
           sourceReferenceUrl: place.googleMapsUri || null,
           externalPlaceId: place.id || null,
-          discoveryState: isOperational ? 'confirmed_physically_open' : 'newly_listed_online',
+          // An online directory listing alone does not prove physical opening; field check verifies physical status
+          discoveryState: 'newly_listed_online',
           confidenceNote: isOperational
-            ? 'Listed as OPERATIONAL in Google Places API'
-            : 'Listed online in Google Places API; physical verification recommended',
+            ? 'Listed as OPERATIONAL online in Google Places API; physical field verification recommended'
+            : `Listed online in Google Places API (status: ${place.businessStatus || 'unspecified'}); physical verification required`,
         });
       }
     }

@@ -38,12 +38,24 @@ export function createBusinessesRouter(store: SamadhanStore) {
   router.get('/export/csv', requireRole('super_admin', 'organization_admin', 'sales_manager'), (req: AuthenticatedRequest, res) => {
     const items = store.searchBusinesses(req.user!.organizationId, {
       query: typeof req.query.q === 'string' ? req.query.q : undefined,
+      countries: parseCsvParam(req.query.countries),
+      states: parseCsvParam(req.query.states),
       cities: parseCsvParam(req.query.cities),
+      districts: parseCsvParam(req.query.districts),
+      localities: parseCsvParam(req.query.localities),
       categories: parseCsvParam(req.query.categories),
+      onlyNew: req.query.onlyNew === 'true',
+      onlyExisting: req.query.onlyExisting === 'true',
+      hasEmail: req.query.hasEmail === 'true',
+      notContacted: req.query.notContacted === 'true',
     });
 
     const escapeCsv = (val: string | number | boolean | null | undefined) => {
-      const str = val == null ? '' : String(val);
+      let str = val == null ? '' : String(val);
+      // Neutralize CSV/Excel formula injection prefixes
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`;
+      }
       return `"${str.replace(/"/g, '""')}"`;
     };
 

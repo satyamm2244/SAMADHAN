@@ -118,8 +118,8 @@ export function DiscoveryPage() {
       setBusinesses(res.items);
       setTotal(res.pagination.total);
       setCoverageNote(res.coverageDisclosure);
-      if (res.items.length > 0 && !selectedBizId) {
-        setSelectedBizId(res.items[0].id);
+      if (res.items.length > 0) {
+        setSelectedBizId((prev) => prev || res.items[0].id);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load businesses', 'error');
@@ -142,7 +142,6 @@ export function DiscoveryPage() {
     gps.latitude,
     gps.longitude,
     page,
-    selectedBizId,
     notify,
   ]);
 
@@ -235,7 +234,19 @@ export function DiscoveryPage() {
   async function handleExportCsv() {
     try {
       const token = localStorage.getItem('samadhan_token');
-      const res = await fetch(api.exportBusinessesCsvUrl(), {
+      const exportUrl = api.exportBusinessesCsvUrl({
+        q: query,
+        countries: selectedCountries.join(','),
+        states: selectedStates.join(','),
+        cities: selectedCities.join(','),
+        localities: selectedLocalities.join(','),
+        categories: selectedCategories.join(','),
+        onlyNew,
+        onlyExisting,
+        hasEmail,
+        notContacted,
+      });
+      const res = await fetch(exportUrl, {
         headers: token ? { Authorization: `Bearer ${token}` } : {},
       });
       if (!res.ok) {
@@ -365,11 +376,27 @@ export function DiscoveryPage() {
         {/* Quick Boolean Filter Chips */}
         <div className="mt-3 flex flex-wrap gap-2">
           {[
-            { label: 'New Businesses', active: onlyNew, toggle: () => setOnlyNew((v) => !v) },
+            {
+              label: 'New Businesses',
+              active: onlyNew,
+              toggle: () => {
+                setOnlyNew((v) => {
+                  const next = !v;
+                  if (next) setOnlyExisting(false);
+                  return next;
+                });
+              },
+            },
             {
               label: 'Existing Businesses',
               active: onlyExisting,
-              toggle: () => setOnlyExisting((v) => !v),
+              toggle: () => {
+                setOnlyExisting((v) => {
+                  const next = !v;
+                  if (next) setOnlyNew(false);
+                  return next;
+                });
+              },
             },
             { label: 'Has Official Email', active: hasEmail, toggle: () => setHasEmail((v) => !v) },
             {

@@ -140,7 +140,18 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  exportBusinessesCsvUrl: () => `${API_BASE}/businesses/export/csv`,
+  exportBusinessesCsvUrl: (params?: Record<string, string | number | boolean | undefined>) => {
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v !== undefined && v !== '' && v !== false) {
+          qs.set(k, String(v));
+        }
+      }
+    }
+    const queryStr = qs.toString();
+    return `${API_BASE}/businesses/export/csv${queryStr ? `?${queryStr}` : ''}`;
+  },
 
   // Radar
   getRadarAreas: () =>

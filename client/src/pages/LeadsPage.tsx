@@ -94,6 +94,10 @@ export function LeadsPage() {
 
   async function handleBulkApply() {
     if (selectedIds.length === 0) return;
+    if (!bulkStatus && !bulkAgentId) {
+      notify('Choose a status or agent before applying bulk update.', 'info');
+      return;
+    }
     try {
       await api.bulkUpdateLeads({
         leadIds: selectedIds,

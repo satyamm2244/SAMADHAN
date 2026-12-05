@@ -34,17 +34,25 @@ export interface AppConfig {
 
 export function loadConfig(): AppConfig {
   const rawCors = process.env.CORS_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173';
+  const nodeEnv = process.env.NODE_ENV || 'development';
+  const devFallbackSecret = 'samadhan-local-dev-secret-change-before-production-deployment';
+  const jwtSecret = process.env.JWT_SECRET || devFallbackSecret;
+
+  if (nodeEnv === 'production' && (!process.env.JWT_SECRET || jwtSecret === devFallbackSecret || jwtSecret.length < 32)) {
+    throw new Error(
+      'FATAL: JWT_SECRET must be set to a strong (>=32 chars) random secret in production.',
+    );
+  }
+
   const emailProviderRaw = (process.env.EMAIL_PROVIDER || 'none').toLowerCase();
   const emailProvider =
     emailProviderRaw === 'resend' || emailProviderRaw === 'ses' ? emailProviderRaw : 'none';
 
   return {
     port: Number(process.env.PORT || 4000),
-    nodeEnv: process.env.NODE_ENV || 'development',
+    nodeEnv,
     corsOrigins: rawCors.split(',').map((s) => s.trim()).filter(Boolean),
-    jwtSecret:
-      process.env.JWT_SECRET ||
-      'samadhan-local-dev-secret-change-before-production-deployment',
+    jwtSecret,
     rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
     rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 500),
     supabaseUrl: process.env.SUPABASE_URL || '',

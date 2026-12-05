@@ -129,27 +129,27 @@ export class SamadhanStore {
         .replace(/[^a-z0-9]+/g, '-')
         .replace(/^-|-$/g, '') || 'organization';
 
-    let org = this.state.organizations.find(
+    const existingOrg = this.state.organizations.find(
       (o) => o.name.toLowerCase() === input.organizationName.trim().toLowerCase(),
     );
-    const isNewOrg = !org;
-    if (!org) {
-      org = {
-        id: this.newId('org'),
-        name: input.organizationName.trim(),
-        slug: `${orgSlug}-${crypto.randomUUID().slice(0, 4)}`,
-        industryFocus: 'Universal Commercial',
-        country: 'India',
-        createdAt: now,
-        updatedAt: now,
-      };
-      this.state.organizations.push(org);
+    if (existingOrg) {
+      throw new Error('ORGANIZATION_ALREADY_EXISTS');
     }
 
+    const org: Organization = {
+      id: this.newId('org'),
+      name: input.organizationName.trim(),
+      slug: `${orgSlug}-${crypto.randomUUID().slice(0, 4)}`,
+      industryFocus: 'Universal Commercial',
+      country: 'India',
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.state.organizations.push(org);
+
     const { hash, salt } = hashPassword(input.password);
-    // Security: first user in a new org becomes organization_admin unless field_agent/sales_manager selected; never allow public signup as super_admin
-    const requestedRole = input.role && input.role !== 'super_admin' ? input.role : 'organization_admin';
-    const assignedRole: UserRole = isNewOrg ? 'organization_admin' : requestedRole;
+    // Security: public registration creates an isolated organization owned by the registrant (never super_admin)
+    const assignedRole: UserRole = 'organization_admin';
 
     const userRecord: StoredUserRecord = {
       id: this.newId('usr'),
@@ -225,6 +225,9 @@ export class SamadhanStore {
       target.assignedAreas = updates.assignedAreas;
     }
     if (typeof updates.isActive === 'boolean') {
+      if (!updates.isActive && target.id === actor.id) {
+        throw new Error('FORBIDDEN_SELF_DEACTIVATION');
+      }
       target.isActive = updates.isActive;
     }
     target.updatedAt = this.nowIso();
@@ -1302,13 +1305,20 @@ export class SamadhanStore {
 
     const now = this.nowIso();
     const campaignId = this.newId('camp');
-    const recipients: EmailRecipientRecord[] = eligibleBusinesses.map((biz) => {
+    const seenEmails = new Set<string>();
+    const recipients: EmailRecipientRecord[] = [];
+
+    for (const biz of eligibleBusinesses) {
       const email = biz.email!.trim().toLowerCase();
+      if (seenEmails.has(email)) {
+        continue;
+      }
+      seenEmails.add(email);
       const lead = this.state.leads.find(
         (l) => l.businessId === biz.id && l.organizationId === organizationId,
       );
       const suppressed = unsubscribedSet.has(email);
-      return {
+      recipients.push({
         id: this.newId('crec'),
         campaignId,
         leadId: lead?.id ?? null,
@@ -1318,8 +1328,8 @@ export class SamadhanStore {
         status: suppressed ? 'suppressed' : 'pending',
         sentAt: null,
         errorMessage: suppressed ? 'Email is on organization unsubscribe suppression list' : null,
-      };
-    });
+      });
+    }
 
     const campaign: EmailCampaign = {
       id: campaignId,
@@ -1412,11 +1422,64 @@ export class SamadhanStore {
     return campaign;
   }
 
+  isEmailUnsubscribed(organizationId: string, email: string): boolean {
+    const norm = email.trim().toLowerCase();
+    return this.state.unsubscribes.some(
+      (u) => u.organizationId === organizationId && u.email === norm,
+    );
+  }
+
+  beginCampaignDispatch(
+    organizationId: string,
+    campaignId: string,
+  ): { campaign: EmailCampaign; pendingRecipients: EmailRecipientRecord[] } {
+    const campaign = this.state.campaigns.find(
+      (c) => c.id === campaignId && c.organizationId === organizationId,
+    );
+    if (!campaign) {
+      throw new Error('CAMPAIGN_NOT_FOUND');
+    }
+    if (campaign.status === 'sending' || campaign.status === 'sent') {
+      throw new Error('CAMPAIGN_ALREADY_DISPATCHING_OR_SENT');
+    }
+    if (campaign.status !== 'approved') {
+      throw new Error('CAMPAIGN_APPROVAL_REQUIRED');
+    }
+    if (!campaign.consentConfirmed) {
+      throw new Error('CONSENT_CONFIRMATION_REQUIRED');
+    }
+
+    campaign.status = 'sending';
+    campaign.updatedAt = this.nowIso();
+    this.persist();
+
+    const pendingRecipients = this.state.campaignRecipients.filter(
+      (r) => r.campaignId === campaignId && r.status === 'pending',
+    );
+    return { campaign, pendingRecipients };
+  }
+
+  revertCampaignDispatchLock(organizationId: string, campaignId: string): void {
+    const campaign = this.state.campaigns.find(
+      (c) => c.id === campaignId && c.organizationId === organizationId,
+    );
+    if (campaign && campaign.status === 'sending') {
+      campaign.status = 'approved';
+      campaign.updatedAt = this.nowIso();
+      this.persist();
+    }
+  }
+
   finalizeCampaignDispatch(
     organizationId: string,
     campaignId: string,
     providerUsed: 'resend' | 'ses',
-    results: Array<{ recipientId: string; success: boolean; error?: string }>,
+    results: Array<{
+      recipientId: string;
+      success: boolean;
+      suppressed?: boolean;
+      error?: string;
+    }>,
     actor: UserProfile,
   ): EmailCampaign | null {
     const campaign = this.state.campaigns.find(
@@ -1431,7 +1494,10 @@ export class SamadhanStore {
     for (const item of results) {
       const rec = this.state.campaignRecipients.find((r) => r.id === item.recipientId);
       if (!rec) continue;
-      if (item.success) {
+      if (item.suppressed) {
+        rec.status = 'suppressed';
+        rec.errorMessage = item.error || 'Email is on organization unsubscribe suppression list';
+      } else if (item.success) {
         rec.status = 'sent';
         rec.sentAt = now;
         delivered += 1;

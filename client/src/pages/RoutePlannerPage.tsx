@@ -54,15 +54,15 @@ export function RoutePlannerPage() {
       setOptimizationAvailable(routeRes.optimizationAvailable);
       setOptimizationNote(routeRes.optimizationLimitationNote);
       setBusinesses(bizRes.items);
-      if (routeRes.plans.length > 0 && !activePlanId) {
-        setActivePlanId(routeRes.plans[0].id);
+      if (routeRes.plans.length > 0) {
+        setActivePlanId((prev) => prev || routeRes.plans[0].id);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to load route plans', 'error');
     } finally {
       setLoading(false);
     }
-  }, [activePlanId, notify]);
+  }, [notify]);
 
   useEffect(() => {
     void loadData();

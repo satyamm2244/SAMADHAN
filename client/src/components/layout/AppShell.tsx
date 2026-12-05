@@ -12,14 +12,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!user) return;
     let active = true;
-    api
-      .getNotifications()
-      .then((res) => {
-        if (active) setUnreadCount(res.unreadCount);
-      })
-      .catch(() => {});
+    const syncUnread = () => {
+      api
+        .getNotifications()
+        .then((res) => {
+          if (active) setUnreadCount(res.unreadCount);
+        })
+        .catch(() => {});
+    };
+    syncUnread();
+    window.addEventListener('samadhan:notifications-updated', syncUnread);
     return () => {
       active = false;
+      window.removeEventListener('samadhan:notifications-updated', syncUnread);
     };
   }, [user]);
 

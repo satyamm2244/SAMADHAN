@@ -42,12 +42,34 @@ export class LicensedDirectoryAdapter implements DiscoverySourceAdapter {
       url.searchParams.set('categories', query.categories.join(','));
     }
 
-    const res = await fetch(url.toString(), {
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        Accept: 'application/json',
-      },
-    });
+    let res: Response;
+    try {
+      res = await fetch(url.toString(), {
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          Authorization: `Bearer ${this.apiKey}`,
+          Accept: 'application/json',
+        },
+      });
+    } catch (err) {
+      return {
+        adapterKey: this.key,
+        adapterName: this.name,
+        configured: true,
+        statusMessage: `Licensed directory network/timeout error: ${err instanceof Error ? err.message : 'Request failed'}`,
+        candidates: [],
+      };
+    }
+
+    if (res.status === 429) {
+      return {
+        adapterKey: this.key,
+        adapterName: this.name,
+        configured: true,
+        statusMessage: 'Licensed directory API rate limit reached (HTTP 429).',
+        candidates: [],
+      };
+    }
 
     if (!res.ok) {
       return {

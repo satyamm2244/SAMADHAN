@@ -37,6 +37,7 @@ export function NotificationsPage() {
   async function handleMarkRead(id: string) {
     try {
       await api.markNotificationRead(id);
+      window.dispatchEvent(new Event('samadhan:notifications-updated'));
       void loadNotifications();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to update notification', 'error');
@@ -47,6 +48,7 @@ export function NotificationsPage() {
     try {
       await api.markAllNotificationsRead();
       notify('All notifications marked as read', 'success');
+      window.dispatchEvent(new Event('samadhan:notifications-updated'));
       void loadNotifications();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to mark notifications read', 'error');

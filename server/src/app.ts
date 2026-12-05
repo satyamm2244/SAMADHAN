@@ -11,7 +11,7 @@ import { createAdminRouter } from './routes/admin.js';
 import { createAnalyticsRouter } from './routes/analytics.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createBusinessesRouter } from './routes/businesses.js';
-import { createCampaignsRouter } from './routes/campaigns.js';
+import { createCampaignsRouter, verifyUnsubscribeToken } from './routes/campaigns.js';
 import { createDashboardRouter } from './routes/dashboard.js';
 import { createFieldOpsRouter } from './routes/fieldOps.js';
 import { createIntegrationsRouter } from './routes/integrations.js';
@@ -60,6 +60,21 @@ export function createApp(options: CreateAppOptions = {}) {
       service: 'samadhan-api',
       timestamp: new Date().toISOString(),
       databaseMode: status.database.mode,
+    });
+  });
+
+  app.get('/api/public/unsubscribe', (req, res) => {
+    const token = typeof req.query.token === 'string' ? req.query.token : '';
+    const verified = verifyUnsubscribeToken(token, config.jwtSecret);
+    if (!verified) {
+      res.status(400).json({ error: 'Invalid or expired unsubscribe token.' });
+      return;
+    }
+    store.addUnsubscribe(verified.orgId, verified.email, 'One-click email opt-out link');
+    res.json({
+      unsubscribed: true,
+      email: verified.email,
+      message: 'You have been unsubscribed from future outreach emails from this organization.',
     });
   });
 

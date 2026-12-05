@@ -2,10 +2,28 @@ import type { NextFunction, Request, Response } from 'express';
 
 const DOMAIN_STATUS_MAP: Record<string, { status: number; message: string }> = {
   EMAIL_ALREADY_EXISTS: { status: 409, message: 'An account with this email already exists.' },
+  ORGANIZATION_ALREADY_EXISTS: {
+    status: 409,
+    message:
+      'An organization with this name already exists. Ask your Organization Admin to invite you rather than registering a new workspace.',
+  },
   BUSINESS_NOT_FOUND: { status: 404, message: 'Business record not found in your organization.' },
   LEAD_NOT_FOUND: { status: 404, message: 'Lead record not found in your organization.' },
-  AGENT_NOT_FOUND: { status: 404, message: 'Field agent not found in your organization.' },
+  AGENT_NOT_FOUND: { status: 404, message: 'Active field agent not found in your organization.' },
   FORBIDDEN_CROSS_ORG: { status: 403, message: 'Cross-organization access is forbidden.' },
+  FORBIDDEN_SELF_DEACTIVATION: {
+    status: 400,
+    message: 'You cannot deactivate your own active administrator account.',
+  },
+  CAMPAIGN_NOT_FOUND: { status: 404, message: 'Campaign not found in your organization.' },
+  CAMPAIGN_APPROVAL_REQUIRED: {
+    status: 400,
+    message: 'Campaign must be explicitly approved before sending.',
+  },
+  CAMPAIGN_ALREADY_DISPATCHING_OR_SENT: {
+    status: 409,
+    message: 'Campaign is already dispatching or has already been sent.',
+  },
   FORBIDDEN_SUPER_ADMIN_ESCALATION: {
     status: 403,
     message: 'Only a Super Admin can grant Super Admin privileges.',

@@ -137,4 +137,63 @@ describe('Authentication, RBAC & Multi-Tenant Organization Isolation', () => {
     expect(first.status).toBe(200);
     expect(first.body.duplicatePrevented).toBe(true);
   });
+
+  it('blocks public signup takeover of an existing organization', async () => {
+    const { app } = makeTestApp();
+    const res = await invokeApp(app, 'POST', '/api/auth/register', {
+      body: {
+        email: 'attacker@evil.example',
+        password: 'Password123!',
+        fullName: 'Attacker',
+        organizationName: 'Apex Pay Solutions',
+      },
+    });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe('ORGANIZATION_ALREADY_EXISTS');
+  });
+
+  it('rejects tampered JWT tokens and prevents admin self-deactivation', async () => {
+    const { app } = makeTestApp();
+    const tampered = await invokeApp(app, 'GET', '/api/businesses', {
+      headers: { Authorization: 'Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3Jfc3VwZXJfMSJ9.invalidsig' },
+    });
+    expect(tampered.status).toBe(401);
+
+    const login = await invokeApp(app, 'POST', '/api/auth/login', {
+      body: { email: 'orgadmin@apexpay.in', password: 'Samadhan@2026' },
+    });
+    const token = login.body.token as string;
+    const selfDeactivate = await invokeApp(app, 'PATCH', '/api/admin/members/usr_org_admin_1', {
+      headers: { Authorization: `Bearer ${token}` },
+      body: { isActive: false },
+    });
+    expect(selfDeactivate.status).toBe(400);
+    expect(selfDeactivate.body.code).toBe('FORBIDDEN_SELF_DEACTIVATION');
+  });
+
+  it('neutralizes CSV formula injection prefixes during business export', async () => {
+    const { app } = makeTestApp();
+    const login = await invokeApp(app, 'POST', '/api/auth/login', {
+      body: { email: 'orgadmin@apexpay.in', password: 'Samadhan@2026' },
+    });
+    const token = login.body.token as string;
+
+    await invokeApp(app, 'POST', '/api/businesses', {
+      headers: { Authorization: `Bearer ${token}` },
+      body: {
+        name: '=HYPERLINK("http://evil.example","Click")',
+        category: 'Retail Shops',
+        address: '10 MG Road',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        country: 'India',
+      },
+    });
+
+    const csvRes = await invokeApp(app, 'GET', '/api/businesses/export/csv', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.text).toContain('"\'=HYPERLINK(');
+  });
 });
