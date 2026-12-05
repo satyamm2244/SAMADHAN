@@ -1,0 +1,41 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Environment variables (NEVER commit actual secrets)
+.env
+.env.local
+.env.development.local
+.env.test.local
+.env.production.local
+*.env
+
+# Build outputs
+dist/
+build/
+client/dist/
+server/dist/
+shared/dist/
+*.tsbuildinfo
+
+# Local runtime & database files
+server/.data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Testing & coverage
+coverage/
+.vitest/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

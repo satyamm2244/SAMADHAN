@@ -1,0 +1,123 @@
+import dotenv from 'dotenv';
+import path from 'node:path';
+import type { IntegrationStatus } from '@samadhan/shared';
+
+dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
+dotenv.config();
+
+export interface AppConfig {
+  port: number;
+  nodeEnv: string;
+  corsOrigins: string[];
+  jwtSecret: string;
+  rateLimitWindowMs: number;
+  rateLimitMax: number;
+  supabaseUrl: string;
+  supabaseAnonKey: string;
+  supabaseServiceRoleKey: string;
+  openaiApiKey: string;
+  openaiModel: string;
+  googlePlacesApiKey: string;
+  licensedDirectoryApiKey: string;
+  licensedDirectoryBaseUrl: string;
+  emailProvider: 'resend' | 'ses' | 'none';
+  emailFromAddress: string;
+  emailFromName: string;
+  resendApiKey: string;
+  awsRegion: string;
+  awsAccessKeyId: string;
+  awsSecretAccessKey: string;
+  googleMapsApiKey: string;
+  mapboxAccessToken: string;
+  routesOptimizationProvider: string;
+}
+
+export function loadConfig(): AppConfig {
+  const rawCors = process.env.CORS_ORIGIN || 'http://localhost:5173,http://127.0.0.1:5173';
+  const emailProviderRaw = (process.env.EMAIL_PROVIDER || 'none').toLowerCase();
+  const emailProvider =
+    emailProviderRaw === 'resend' || emailProviderRaw === 'ses' ? emailProviderRaw : 'none';
+
+  return {
+    port: Number(process.env.PORT || 4000),
+    nodeEnv: process.env.NODE_ENV || 'development',
+    corsOrigins: rawCors.split(',').map((s) => s.trim()).filter(Boolean),
+    jwtSecret:
+      process.env.JWT_SECRET ||
+      'samadhan-local-dev-secret-change-before-production-deployment',
+    rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
+    rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 500),
+    supabaseUrl: process.env.SUPABASE_URL || '',
+    supabaseAnonKey: process.env.SUPABASE_ANON_KEY || '',
+    supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
+    openaiApiKey: process.env.OPENAI_API_KEY || '',
+    openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+    googlePlacesApiKey: process.env.GOOGLE_PLACES_API_KEY || '',
+    licensedDirectoryApiKey: process.env.LICENSED_DIRECTORY_API_KEY || '',
+    licensedDirectoryBaseUrl: process.env.LICENSED_DIRECTORY_BASE_URL || '',
+    emailProvider,
+    emailFromAddress: process.env.EMAIL_FROM_ADDRESS || '',
+    emailFromName: process.env.EMAIL_FROM_NAME || 'SAMADHAN Outreach',
+    resendApiKey: process.env.RESEND_API_KEY || '',
+    awsRegion: process.env.AWS_REGION || '',
+    awsAccessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
+    awsSecretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
+    googleMapsApiKey: process.env.VITE_GOOGLE_MAPS_API_KEY || '',
+    mapboxAccessToken: process.env.VITE_MAPBOX_ACCESS_TOKEN || '',
+    routesOptimizationProvider: process.env.ROUTES_OPTIMIZATION_PROVIDER || 'none',
+  };
+}
+
+export function getIntegrationStatus(cfg: AppConfig): IntegrationStatus {
+  const supabaseConfigured = Boolean(cfg.supabaseUrl && cfg.supabaseServiceRoleKey);
+  const openaiConfigured = Boolean(cfg.openaiApiKey);
+  const googlePlacesConfigured = Boolean(cfg.googlePlacesApiKey);
+  const licensedDirectoryConfigured = Boolean(
+    cfg.licensedDirectoryApiKey && cfg.licensedDirectoryBaseUrl,
+  );
+  const emailConfigured =
+    (cfg.emailProvider === 'resend' && Boolean(cfg.resendApiKey && cfg.emailFromAddress)) ||
+    (cfg.emailProvider === 'ses' &&
+      Boolean(cfg.awsRegion && cfg.awsAccessKeyId && cfg.awsSecretAccessKey && cfg.emailFromAddress));
+
+  const activeAdapters: string[] = ['Manual / Field Verification'];
+  if (googlePlacesConfigured) activeAdapters.push('Google Places API');
+  if (licensedDirectoryConfigured) activeAdapters.push('Licensed Commercial Directory');
+
+  return {
+    database: {
+      mode: supabaseConfigured ? 'supabase' : 'local_sandbox',
+      configured: supabaseConfigured,
+      label: supabaseConfigured
+        ? 'Connected to Supabase PostgreSQL'
+        : 'Local Persistent Sandbox (Sample + Local Records)',
+    },
+    ai: {
+      configured: openaiConfigured,
+      provider: openaiConfigured ? 'openai' : 'none',
+      model: openaiConfigured ? cfg.openaiModel : undefined,
+    },
+    discovery: {
+      googlePlacesConfigured,
+      licensedDirectoryConfigured,
+      activeAdapters,
+      coverageNote:
+        'Discovery reflects indexed records from configured licensed providers and verified field submissions. No single directory indexes every business in existence.',
+    },
+    maps: {
+      googleMapsConfigured: Boolean(cfg.googleMapsApiKey),
+      mapboxConfigured: Boolean(cfg.mapboxAccessToken),
+      routeOptimizationAvailable: cfg.routesOptimizationProvider !== 'none',
+      defaultMapProvider: cfg.googleMapsApiKey
+        ? 'Google Maps'
+        : cfg.mapboxAccessToken
+          ? 'Mapbox'
+          : 'OpenStreetMap (Leaflet)',
+    },
+    email: {
+      configured: emailConfigured,
+      provider: emailConfigured ? cfg.emailProvider : 'none',
+      fromAddress: emailConfigured ? cfg.emailFromAddress : undefined,
+    },
+  };
+}

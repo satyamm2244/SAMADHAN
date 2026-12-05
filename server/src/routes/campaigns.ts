@@ -1,0 +1,215 @@
+import { Router } from 'express';
+import {
+  createCampaignSchema,
+  generateAiEmailSchema,
+  unsubscribeSchema,
+} from '@samadhan/shared';
+import type { AppConfig } from '../config.js';
+import type { SamadhanStore } from '../db/store.js';
+import { generateEmailDraft } from '../integrations/ai/emailGenerator.js';
+import { ResendEmailAdapter } from '../integrations/email/resendAdapter.js';
+import { SesEmailAdapter } from '../integrations/email/sesAdapter.js';
+import type { AuthenticatedRequest } from '../middleware/auth.js';
+import { requireRole } from '../middleware/rbac.js';
+import { validateBody } from '../middleware/validate.js';
+
+export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
+  const router = Router();
+
+  const resendAdapter = new ResendEmailAdapter(config.resendApiKey, config.emailFromAddress);
+  const sesAdapter = new SesEmailAdapter(
+    config.awsRegion,
+    config.awsAccessKeyId,
+    config.awsSecretAccessKey,
+    config.emailFromAddress,
+  );
+
+  router.get(
+    '/',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    (req: AuthenticatedRequest, res) => {
+      res.json({
+        campaigns: store.listCampaigns(req.user!.organizationId),
+      });
+    },
+  );
+
+  router.get(
+    '/unsubscribes/list',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    (req: AuthenticatedRequest, res) => {
+      res.json({
+        unsubscribes: store.listUnsubscribes(req.user!.organizationId),
+      });
+    },
+  );
+
+  router.post(
+    '/unsubscribes',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    validateBody(unsubscribeSchema),
+    (req: AuthenticatedRequest, res) => {
+      const record = store.addUnsubscribe(
+        req.user!.organizationId,
+        req.body.email,
+        req.body.reason,
+      );
+      res.status(201).json({ unsubscribe: record });
+    },
+  );
+
+  router.get(
+    '/:id',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    (req: AuthenticatedRequest, res) => {
+      const detail = store.getCampaignDetail(req.user!.organizationId, String(req.params.id));
+      if (!detail) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      res.json(detail);
+    },
+  );
+
+  router.post(
+    '/ai-generate',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    validateBody(generateAiEmailSchema),
+    async (req, res, next) => {
+      try {
+        const draft = await generateEmailDraft(
+          req.body,
+          config.openaiApiKey,
+          config.openaiModel,
+        );
+        res.json(draft);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    validateBody(createCampaignSchema),
+    (req: AuthenticatedRequest, res, next) => {
+      try {
+        const result = store.createCampaign(req.user!.organizationId, req.body, req.user!);
+        res.status(201).json(result);
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/:id/approve',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    (req: AuthenticatedRequest, res, next) => {
+      try {
+        const approved = store.approveCampaign(
+          req.user!.organizationId,
+          String(req.params.id),
+          req.user!,
+        );
+        if (!approved) {
+          res.status(404).json({ error: 'Campaign not found.' });
+          return;
+        }
+        res.json({ campaign: approved });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.post(
+    '/:id/send',
+    requireRole('super_admin', 'organization_admin', 'sales_manager'),
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const detail = store.getCampaignDetail(req.user!.organizationId, String(req.params.id));
+        if (!detail) {
+          res.status(404).json({ error: 'Campaign not found.' });
+          return;
+        }
+
+        const { campaign, recipients } = detail;
+        if (campaign.status !== 'approved') {
+          res.status(400).json({
+            error:
+              'Campaign must be explicitly reviewed and approved before sending.',
+            code: 'CAMPAIGN_APPROVAL_REQUIRED',
+          });
+          return;
+        }
+
+        const activeAdapter =
+          config.emailProvider === 'resend'
+            ? resendAdapter
+            : config.emailProvider === 'ses'
+              ? sesAdapter
+              : null;
+
+        if (!activeAdapter || !activeAdapter.isConfigured()) {
+          res.status(422).json({
+            error:
+              'Email delivery provider is not connected. Configure EMAIL_PROVIDER (resend or ses) and provider credentials on the server before dispatching campaigns.',
+            code: 'EMAIL_PROVIDER_NOT_CONFIGURED',
+          });
+          return;
+        }
+
+        const pendingRecipients = recipients.filter((r) => r.status === 'pending');
+        if (pendingRecipients.length === 0) {
+          res.status(400).json({
+            error: 'No eligible non-suppressed pending recipients in this campaign.',
+          });
+          return;
+        }
+
+        const results: Array<{ recipientId: string; success: boolean; error?: string }> = [];
+        for (const rec of pendingRecipients) {
+          const personalizedSubject = campaign.subject
+            .replace(/\{\{business_name\}\}/g, rec.businessName)
+            .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '');
+          const personalizedBody = campaign.bodyTemplate
+            .replace(/\{\{business_name\}\}/g, rec.businessName)
+            .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '')
+            .replace(
+              /\{\{unsubscribe_url\}\}/g,
+              `${config.corsOrigins[0] || ''}/campaigns?unsubscribe=${encodeURIComponent(rec.email)}`,
+            );
+
+          const sendResult = await activeAdapter.send({
+            to: rec.email,
+            subject: personalizedSubject,
+            textBody: personalizedBody,
+            fromAddress: config.emailFromAddress,
+            fromName: config.emailFromName,
+          });
+          results.push({
+            recipientId: rec.id,
+            success: sendResult.success,
+            error: sendResult.error,
+          });
+        }
+
+        const updatedCampaign = store.finalizeCampaignDispatch(
+          req.user!.organizationId,
+          campaign.id,
+          activeAdapter.provider,
+          results,
+          req.user!,
+        );
+
+        res.json({ campaign: updatedCampaign, dispatchResults: results });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  return router;
+}
