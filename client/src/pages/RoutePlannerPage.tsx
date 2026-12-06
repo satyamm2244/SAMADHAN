@@ -12,6 +12,8 @@ import {
   VISIT_STATUS_OPTIONS,
   type BusinessWithOperationalContext,
   type RoutePlan,
+  type RouteStop,
+  type StatusOption,
   type VisitStatus,
 } from '@samadhan/shared';
 import { InteractiveMap } from '../components/maps/InteractiveMap';
@@ -96,7 +98,7 @@ export function RoutePlannerPage() {
   async function handleMoveStop(plan: RoutePlan, idx: number, direction: -1 | 1) {
     const targetIdx = idx + direction;
     if (targetIdx < 0 || targetIdx >= plan.stops.length) return;
-    const ids = plan.stops.map((s) => s.id);
+    const ids = plan.stops.map((s: RouteStop) => s.id);
     const [moved] = ids.splice(idx, 1);
     ids.splice(targetIdx, 0, moved);
     try {
@@ -272,7 +274,7 @@ export function RoutePlannerPage() {
                 </div>
 
                 <div className="space-y-3">
-                  {activePlan.stops.map((stop, idx) => (
+                  {activePlan.stops.map((stop: RouteStop, idx: number) => (
                     <div
                       key={stop.id}
                       className={`rounded-2xl border p-4 ${
@@ -327,7 +329,7 @@ export function RoutePlannerPage() {
                           aria-label={`Visit status for ${stop.businessName}`}
                           className="rounded-full border border-[#01472e]/20 bg-[#fefae0] px-3 py-1.5 text-xs font-semibold"
                         >
-                          {VISIT_STATUS_OPTIONS.map((opt) => (
+                          {VISIT_STATUS_OPTIONS.map((opt: StatusOption<VisitStatus>) => (
                             <option key={opt.value} value={opt.value}>
                               {opt.label}
                             </option>
@@ -364,7 +366,7 @@ export function RoutePlannerPage() {
             <InteractiveMap
               markers={
                 activePlan
-                  ? activePlan.stops.map((s) => ({
+                  ? activePlan.stops.map((s: RouteStop) => ({
                       id: s.businessId,
                       title: `${s.stopOrder}. ${s.businessName}`,
                       subtitle: s.address,

@@ -26,7 +26,21 @@ export const STANDARD_BUSINESS_CATEGORIES: string[] = [
   'Startups & Tech',
 ];
 
-export const LEAD_STATUS_OPTIONS: Array<{ value: LeadStatus; label: string }> = [
+export interface StatusOption<T extends string> {
+  value: T;
+  label: string;
+}
+
+export interface GeographyPreset {
+  country: string;
+  state: string;
+  city: string;
+  districts: string[];
+  localities: string[];
+  center: { lat: number; lng: number };
+}
+
+export const LEAD_STATUS_OPTIONS: Array<StatusOption<LeadStatus>> = [
   { value: 'new', label: 'New' },
   { value: 'not_contacted', label: 'Not Contacted' },
   { value: 'contacted', label: 'Contacted' },
@@ -39,7 +53,7 @@ export const LEAD_STATUS_OPTIONS: Array<{ value: LeadStatus; label: string }> = 
   { value: 'installation_completed', label: 'Installation Completed' },
 ];
 
-export const VISIT_STATUS_OPTIONS: Array<{ value: VisitStatus; label: string }> = [
+export const VISIT_STATUS_OPTIONS: Array<StatusOption<VisitStatus>> = [
   { value: 'pending', label: 'Pending' },
   { value: 'on_the_way', label: 'On the Way' },
   { value: 'visited', label: 'Visited' },
@@ -62,14 +76,7 @@ export const ROLE_LABELS: Record<UserRole, string> = {
   field_agent: 'Field Agent',
 };
 
-export const GEOGRAPHY_PRESETS: Array<{
-  country: string;
-  state: string;
-  city: string;
-  districts: string[];
-  localities: string[];
-  center: { lat: number; lng: number };
-}> = [
+export const GEOGRAPHY_PRESETS: GeographyPreset[] = [
   {
     country: 'India',
     state: 'Karnataka',

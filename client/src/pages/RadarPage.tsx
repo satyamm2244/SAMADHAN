@@ -5,6 +5,7 @@ import {
   GEOGRAPHY_PRESETS,
   STANDARD_BUSINESS_CATEGORIES,
   type DiscoveryEvent,
+  type GeographyPreset,
   type MonitoredArea,
 } from '@samadhan/shared';
 import { Button } from '../components/ui/Button';
@@ -68,7 +69,9 @@ export function RadarPage() {
 
   async function handleCreateArea(e: React.FormEvent) {
     e.preventDefault();
-    const geo = GEOGRAPHY_PRESETS.find((g) => g.city === form.city) || GEOGRAPHY_PRESETS[0];
+    const geo =
+      GEOGRAPHY_PRESETS.find((g: GeographyPreset) => g.city === form.city) ||
+      GEOGRAPHY_PRESETS[0];
     const finalCategories = form.customCategory.trim()
       ? [...form.categories, form.customCategory.trim()]
       : form.categories;
@@ -211,7 +214,7 @@ export function RadarPage() {
                 onChange={(e) => setForm({ ...form, city: e.target.value })}
                 className="rounded-2xl border border-[#01472e]/20 bg-[#fefae0] px-4 py-2.5 text-sm"
               >
-                {GEOGRAPHY_PRESETS.map((g) => (
+                {GEOGRAPHY_PRESETS.map((g: GeographyPreset) => (
                   <option key={g.city} value={g.city}>
                     {g.city}, {g.state}
                   </option>
@@ -245,7 +248,7 @@ export function RadarPage() {
               </label>
               {!form.includeAllCategories && (
                 <div className="flex flex-wrap gap-1.5">
-                  {STANDARD_BUSINESS_CATEGORIES.slice(0, 10).map((cat) => {
+                  {STANDARD_BUSINESS_CATEGORIES.slice(0, 10).map((cat: string) => {
                     const active = form.categories.includes(cat);
                     return (
                       <button
