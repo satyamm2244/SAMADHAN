@@ -10,6 +10,11 @@ export interface DiscoveryQuery {
   radiusKm: number;
   categories: string[];
   includeAllCategories: boolean;
+  mode?: 'text' | 'nearby';
+  centerLatitude?: number | null;
+  centerLongitude?: number | null;
+  pageToken?: string | null;
+  maxResultsPerCategory?: number;
 }
 
 export interface DiscoveredBusinessCandidate {
@@ -43,6 +48,8 @@ export interface DiscoveryAdapterResult {
   configured: boolean;
   statusMessage: string;
   candidates: DiscoveredBusinessCandidate[];
+  nextPageToken?: string | null;
+  attribution?: string;
 }
 
 export interface DiscoverySourceAdapter {

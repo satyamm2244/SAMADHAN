@@ -97,6 +97,8 @@ export function createRadarRouter(repo: SamadhanRepository, config: AppConfig) {
           radiusKm: area.radiusKm,
           categories: area.categories,
           includeAllCategories: area.includeAllCategories,
+          centerLatitude: area.centerLatitude,
+          centerLongitude: area.centerLongitude,
         };
 
         const adapterReports = [];

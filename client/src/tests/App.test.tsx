@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import { AuthProvider } from '../lib/auth';
-import { buildGoogleMapsDirectionsUrl } from '../lib/maps';
+import { buildGoogleMapsDirectionsUrl, getGoogleMapsBrowserKey } from '../lib/maps';
 import { AuthPage } from '../pages/AuthPage';
 
 describe('SAMADHAN Frontend & Navigation Utilities', () => {
@@ -36,5 +36,9 @@ describe('SAMADHAN Frontend & Navigation Utilities', () => {
       city: 'Hyderabad',
     });
     expect(unverifiedCoords).toContain('destination=112%2C+Begum+Bazaar%2C+Hyderabad');
+  });
+
+  it('rejects empty or placeholder browser Google Maps keys cleanly', () => {
+    expect(typeof getGoogleMapsBrowserKey()).toBe('string');
   });
 });

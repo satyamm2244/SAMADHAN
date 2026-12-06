@@ -1,10 +1,28 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { createBusinessSchema } from '@samadhan/shared';
+import type { AppConfig } from '../config.js';
 import type { SamadhanRepository } from '../db/repository.js';
+import { GooglePlacesAdapter } from '../integrations/discovery/googlePlacesAdapter.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { validateBody } from '../middleware/validate.js';
+
+const googlePlacesDiscoverSchema = z.object({
+  mode: z.enum(['text', 'nearby']).default('text'),
+  country: z.string().trim().max(120).default('India'),
+  state: z.string().trim().max(120).default(''),
+  city: z.string().trim().max(120).default(''),
+  locality: z.string().trim().max(120).optional().nullable(),
+  categories: z.array(z.string().trim().min(1).max(100)).default([]),
+  includeAllCategories: z.boolean().default(false),
+  centerLat: z.number().min(-90).max(90).optional().nullable(),
+  centerLng: z.number().min(-180).max(180).optional().nullable(),
+  radiusKm: z.number().min(0.5).max(50).default(5),
+  pageToken: z.string().trim().max(1024).optional().nullable(),
+  maxResultsPerCategory: z.number().int().min(1).max(20).default(10),
+  saveToRegistry: z.boolean().default(true),
+});
 
 function parseCsvParam(val: unknown): string[] | undefined {
   if (typeof val !== 'string' || !val.trim()) return undefined;
@@ -14,8 +32,9 @@ function parseCsvParam(val: unknown): string[] | undefined {
     .filter(Boolean);
 }
 
-export function createBusinessesRouter(repo: SamadhanRepository) {
+export function createBusinessesRouter(repo: SamadhanRepository, config?: AppConfig) {
   const router = Router();
+  const googlePlaces = new GooglePlacesAdapter(config?.googlePlacesApiKey || '');
 
   router.get('/categories', async (req: AuthenticatedRequest, res, next) => {
     try {
@@ -42,6 +61,118 @@ export function createBusinessesRouter(repo: SamadhanRepository) {
   router.get('/sources', async (_req, res, next) => {
     try {
       res.json({ sources: await repo.listSources() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post(
+    '/discover/google-places',
+    validateBody(googlePlacesDiscoverSchema),
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const body = req.body as z.infer<typeof googlePlacesDiscoverSchema>;
+        const result = await googlePlaces.discover({
+          organizationId: req.user!.organizationId,
+          country: body.country,
+          state: body.state,
+          city: body.city,
+          locality: body.locality,
+          radiusKm: body.radiusKm,
+          categories: body.categories,
+          includeAllCategories: body.includeAllCategories,
+          mode: body.mode,
+          centerLatitude: body.centerLat,
+          centerLongitude: body.centerLng,
+          pageToken: body.pageToken,
+          maxResultsPerCategory: body.maxResultsPerCategory,
+        });
+
+        if (!result.configured) {
+          res.status(422).json({
+            error: result.statusMessage,
+            code: 'GOOGLE_PLACES_NOT_CONFIGURED',
+            configured: false,
+          });
+          return;
+        }
+
+        let savedCount = 0;
+        let duplicatesPrevented = 0;
+        const savedBusinesses = [];
+
+        if (body.saveToRegistry) {
+          for (const candidate of result.candidates) {
+            const saved = await repo.createBusiness(
+              req.user!.organizationId,
+              {
+                name: candidate.name,
+                category: candidate.category,
+                isCustomCategory: candidate.isCustomCategory,
+                address: candidate.address,
+                locality: candidate.locality,
+                district: candidate.district,
+                city: candidate.city || body.city || 'Unknown',
+                state: candidate.state || body.state || 'Unknown',
+                country: candidate.country || body.country || 'Unknown',
+                postalCode: candidate.postalCode,
+                latitude: candidate.latitude,
+                longitude: candidate.longitude,
+                coordinatesVerified: candidate.coordinatesVerified,
+                phone: candidate.phone,
+                email: candidate.email,
+                website: candidate.website,
+                discoveryState: candidate.discoveryState,
+                sourceKey: 'google_places',
+                sourceId: candidate.sourceId,
+                sourceName: candidate.sourceName,
+                sourceReferenceUrl: candidate.sourceReferenceUrl,
+                externalPlaceId: candidate.externalPlaceId,
+                isSampleData: false,
+              },
+              req.user!,
+            );
+            if (saved.duplicatePrevented) {
+              duplicatesPrevented += 1;
+            } else {
+              savedCount += 1;
+            }
+            savedBusinesses.push(saved.business);
+          }
+        }
+
+        res.json({
+          configured: true,
+          statusMessage: result.statusMessage,
+          attribution: result.attribution || 'Powered by Google',
+          candidates: result.candidates,
+          savedBusinesses,
+          savedCount,
+          duplicatesPrevented,
+          nextPageToken: result.nextPageToken || null,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
+
+  router.get('/discover/google-places/:placeId', async (req, res, next) => {
+    try {
+      const detail = await googlePlaces.getPlaceDetails(String(req.params.placeId));
+      if (!detail.configured) {
+        res.status(422).json({
+          error: detail.statusMessage,
+          code: 'GOOGLE_PLACES_NOT_CONFIGURED',
+          configured: false,
+        });
+        return;
+      }
+      if (!detail.candidate) {
+        res.status(404).json({ error: detail.statusMessage });
+        return;
+      }
+      res.json(detail);
     } catch (err) {
       next(err);
     }

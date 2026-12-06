@@ -31,7 +31,7 @@ import { useAuth } from '../lib/auth';
 import { buildGoogleMapsDirectionsUrl, useRealGeolocation } from '../lib/maps';
 
 export function DiscoveryPage() {
-  const { user } = useAuth();
+  const { user, integrationStatus } = useAuth();
   const { notify } = useToast();
   const { gps, requestLocation } = useRealGeolocation();
 
@@ -39,6 +39,8 @@ export function DiscoveryPage() {
   const [categories, setCategories] = useState<BusinessCategory[]>([]);
   const [coverageNote, setCoverageNote] = useState('');
   const [loading, setLoading] = useState(true);
+  const [discoveringLive, setDiscoveringLive] = useState(false);
+  const [googleNextPageToken, setGoogleNextPageToken] = useState<string | null>(null);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
 
@@ -231,6 +233,39 @@ export function DiscoveryPage() {
     }
   }
 
+  async function handleGooglePlacesSearch(nextToken?: string | null) {
+    setDiscoveringLive(true);
+    try {
+      const targetCity = selectedCities[0] || 'Bengaluru';
+      const geoPreset = GEOGRAPHY_PRESETS.find((g) => g.city === targetCity) || GEOGRAPHY_PRESETS[0];
+      const useNearby = gps.status === 'granted' && gps.latitude != null && gps.longitude != null && Boolean(radiusKm);
+      const res = await api.discoverGooglePlaces({
+        mode: useNearby ? 'nearby' : 'text',
+        country: selectedCountries[0] || geoPreset.country,
+        state: selectedStates[0] || geoPreset.state,
+        city: targetCity,
+        locality: selectedLocalities[0] || null,
+        categories: selectedCategories,
+        includeAllCategories: selectedCategories.length === 0,
+        centerLat: useNearby ? gps.latitude : geoPreset.center.lat,
+        centerLng: useNearby ? gps.longitude : geoPreset.center.lng,
+        radiusKm: radiusKm ? Number(radiusKm) : 5,
+        pageToken: nextToken || null,
+        saveToRegistry: true,
+      });
+      setGoogleNextPageToken(res.nextPageToken);
+      notify(
+        `${res.statusMessage} (${res.savedCount} saved, ${res.duplicatesPrevented} duplicate(s) prevented) · ${res.attribution}`,
+        'success',
+      );
+      void fetchBusinesses();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Google Places discovery failed', 'error');
+    } finally {
+      setDiscoveringLive(false);
+    }
+  }
+
   async function handleExportCsv() {
     try {
       const token = localStorage.getItem('samadhan_token');
@@ -301,6 +336,31 @@ export function DiscoveryPage() {
           <h1 className="font-display text-4xl uppercase sm:text-5xl">Business Discovery</h1>
         </div>
         <div className="flex flex-wrap gap-2">
+          <Button
+            variant="secondary"
+            size="sm"
+            loading={discoveringLive}
+            onClick={() => handleGooglePlacesSearch(null)}
+            title={
+              integrationStatus?.discovery.googlePlacesConfigured
+                ? 'Search live Google Places API (New)'
+                : 'Requires GOOGLE_PLACES_API_KEY configured on backend'
+            }
+          >
+            {integrationStatus?.discovery.googlePlacesConfigured
+              ? 'Live Google Places'
+              : 'Google Places (Setup)'}
+          </Button>
+          {googleNextPageToken && (
+            <Button
+              variant="outline"
+              size="sm"
+              loading={discoveringLive}
+              onClick={() => handleGooglePlacesSearch(googleNextPageToken)}
+            >
+              Next Places Page
+            </Button>
+          )}
           <Button
             variant="outline"
             size="sm"

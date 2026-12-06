@@ -148,6 +148,56 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
       includeAllCategories: false,
     });
     expect(timeoutResult.statusMessage).toMatch(/timed out/i);
+
+    // Nearby Search & Place Details verification
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          places: [
+            {
+              id: 'ChIJN1t_tDeuEmsRUsoyG83frY4',
+              displayName: { text: 'Indiranagar Filter Coffee' },
+              formattedAddress: '12th Main Rd, Indiranagar, Bengaluru',
+              location: { latitude: 12.9718, longitude: 77.6412 },
+              nationalPhoneNumber: '080 1234 5678',
+              businessStatus: 'OPERATIONAL',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const nearbyRes = await adapter.discover({
+      organizationId: 'org_apex',
+      country: 'India',
+      state: 'Karnataka',
+      city: 'Bengaluru',
+      radiusKm: 2,
+      categories: ['Restaurants & Cafes'],
+      includeAllCategories: false,
+      mode: 'nearby',
+      centerLatitude: 12.9716,
+      centerLongitude: 77.641,
+    });
+    expect(nearbyRes.candidates).toHaveLength(1);
+    expect(nearbyRes.candidates[0].externalPlaceId).toBe('ChIJN1t_tDeuEmsRUsoyG83frY4');
+    expect(nearbyRes.candidates[0].coordinatesVerified).toBe(true);
+    expect(nearbyRes.attribution).toBe('Powered by Google');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          id: 'ChIJN1t_tDeuEmsRUsoyG83frY4',
+          displayName: { text: 'Indiranagar Filter Coffee' },
+          formattedAddress: '12th Main Rd, Indiranagar, Bengaluru',
+          websiteUri: 'https://filtercoffee.example.in',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const detailsRes = await adapter.getPlaceDetails('ChIJN1t_tDeuEmsRUsoyG83frY4');
+    expect(detailsRes.candidate?.website).toBe('https://filtercoffee.example.in');
+    expect(detailsRes.candidate?.email).toBeNull();
   });
 
   it('exposes liveness and readiness health endpoints', async () => {

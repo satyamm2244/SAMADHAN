@@ -140,6 +140,50 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  discoverGooglePlaces: (payload: {
+    mode?: 'text' | 'nearby';
+    country?: string;
+    state?: string;
+    city?: string;
+    locality?: string | null;
+    categories?: string[];
+    includeAllCategories?: boolean;
+    centerLat?: number | null;
+    centerLng?: number | null;
+    radiusKm?: number;
+    pageToken?: string | null;
+    maxResultsPerCategory?: number;
+    saveToRegistry?: boolean;
+  }) =>
+    request<{
+      configured: boolean;
+      statusMessage: string;
+      attribution: string;
+      candidates: Array<{
+        name: string;
+        category: string;
+        address: string;
+        city: string;
+        state: string;
+        country: string;
+        latitude: number | null;
+        longitude: number | null;
+        coordinatesVerified: boolean;
+        phone?: string | null;
+        email?: string | null;
+        website?: string | null;
+        sourceReferenceUrl?: string | null;
+        externalPlaceId?: string | null;
+      }>;
+      savedBusinesses: Business[];
+      savedCount: number;
+      duplicatesPrevented: number;
+      nextPageToken: string | null;
+    }>('/businesses/discover/google-places', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   exportBusinessesCsvUrl: (params?: Record<string, string | number | boolean | undefined>) => {
     const qs = new URLSearchParams();
     if (params) {

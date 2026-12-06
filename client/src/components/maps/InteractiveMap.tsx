@@ -1,5 +1,15 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
+import {
+  buildGoogleMapsDirectionsUrl,
+  getGoogleMapsBrowserKey,
+  loadGoogleMapsApi,
+  type GoogleInfoWindowInstance,
+  type GoogleMapInstance,
+  type GoogleMapsNamespace,
+  type GoogleMarkerInstance,
+  type GooglePolylineInstance,
+} from '../../lib/maps';
 
 export interface MapMarkerItem {
   id: string;
@@ -21,6 +31,31 @@ interface InteractiveMapProps {
   drawPolyline?: boolean;
 }
 
+const GOOGLE_EDITORIAL_STYLE: Array<Record<string, unknown>> = [
+  { elementType: 'geometry', stylers: [{ color: '#f5f2dc' }] },
+  { elementType: 'labels.text.fill', stylers: [{ color: '#01472e' }] },
+  { elementType: 'labels.text.stroke', stylers: [{ color: '#fefae0' }] },
+  { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#ccd5ae' }] },
+  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#ffffff' }] },
+  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#e9edc9' }] },
+  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#a3b18a' }] },
+];
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function buildMarkerSvgDataUrl(selected: boolean): string {
+  const fill = selected ? '#01472e' : '#fefae0';
+  const stroke = selected ? '#ccd5ae' : '#01472e';
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="38" height="38" viewBox="0 0 38 38"><circle cx="19" cy="19" r="15" fill="${fill}" stroke="${stroke}" stroke-width="3"/></svg>`;
+  return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
+}
+
 export function InteractiveMap({
   markers,
   selectedId,
@@ -30,11 +65,71 @@ export function InteractiveMap({
   drawPolyline = false,
 }: InteractiveMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const mapRef = useRef<L.Map | null>(null);
-  const layerGroupRef = useRef<L.LayerGroup | null>(null);
 
+  // Google Maps refs
+  const googleNsRef = useRef<GoogleMapsNamespace | null>(null);
+  const googleMapRef = useRef<GoogleMapInstance | null>(null);
+  const googleMarkersRef = useRef<GoogleMarkerInstance[]>([]);
+  const googlePolyRef = useRef<GooglePolylineInstance | null>(null);
+  const googleInfoRef = useRef<GoogleInfoWindowInstance | null>(null);
+
+  // Leaflet fallback refs
+  const leafletMapRef = useRef<L.Map | null>(null);
+  const leafletGroupRef = useRef<L.LayerGroup | null>(null);
+
+  const browserKey = getGoogleMapsBrowserKey();
+  const [providerMode, setProviderMode] = useState<'google_loading' | 'google' | 'leaflet'>(
+    browserKey ? 'google_loading' : 'leaflet',
+  );
+  const [googleLoadError, setGoogleLoadError] = useState<string | null>(null);
+
+  // 1. Initialize Google Maps (if configured) or Leaflet fallback
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    let cancelled = false;
+
+    if (!browserKey) {
+      setProviderMode('leaflet');
+      return;
+    }
+
+    setProviderMode('google_loading');
+    loadGoogleMapsApi(browserKey)
+      .then((gmaps) => {
+        if (cancelled || !containerRef.current) return;
+        // Tear down Leaflet if it had been mounted earlier
+        if (leafletMapRef.current) {
+          leafletMapRef.current.remove();
+          leafletMapRef.current = null;
+          leafletGroupRef.current = null;
+        }
+        googleNsRef.current = gmaps;
+        googleMapRef.current = new gmaps.Map(containerRef.current, {
+          center: { lat: 12.9716, lng: 77.5946 },
+          zoom: 12,
+          mapTypeControl: false,
+          streetViewControl: false,
+          fullscreenControl: true,
+          styles: GOOGLE_EDITORIAL_STYLE,
+        });
+        setGoogleLoadError(null);
+        setProviderMode('google');
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setGoogleLoadError(
+          err instanceof Error ? err.message : 'Google Maps failed to load; using OpenStreetMap fallback.',
+        );
+        setProviderMode('leaflet');
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [browserKey]);
+
+  // 2. Initialize Leaflet fallback only when providerMode === 'leaflet'
+  useEffect(() => {
+    if (providerMode !== 'leaflet' || !containerRef.current || leafletMapRef.current) return;
 
     const map = L.map(containerRef.current, {
       center: [12.9716, 77.5946],
@@ -48,19 +143,145 @@ export function InteractiveMap({
     }).addTo(map);
 
     const group = L.layerGroup().addTo(map);
-    mapRef.current = map;
-    layerGroupRef.current = group;
+    leafletMapRef.current = map;
+    leafletGroupRef.current = group;
 
     return () => {
       map.remove();
-      mapRef.current = null;
-      layerGroupRef.current = null;
+      leafletMapRef.current = null;
+      leafletGroupRef.current = null;
     };
-  }, []);
+  }, [providerMode]);
 
+  // 3. Render markers, polyline, bounds, and GPS onto Google Maps
   useEffect(() => {
-    const map = mapRef.current;
-    const group = layerGroupRef.current;
+    if (providerMode !== 'google') return;
+    const gmaps = googleNsRef.current;
+    const map = googleMapRef.current;
+    if (!gmaps || !map) return;
+
+    for (const m of googleMarkersRef.current) m.setMap(null);
+    googleMarkersRef.current = [];
+    if (googlePolyRef.current) {
+      googlePolyRef.current.setMap(null);
+      googlePolyRef.current = null;
+    }
+    if (googleInfoRef.current) {
+      googleInfoRef.current.close();
+    }
+
+    const validMarkers = markers.filter(
+      (m) =>
+        m.coordinatesVerified &&
+        typeof m.latitude === 'number' &&
+        typeof m.longitude === 'number',
+    );
+
+    const bounds = new gmaps.LatLngBounds();
+    const path: Array<{ lat: number; lng: number }> = [];
+
+    for (const item of validMarkers) {
+      const position = { lat: item.latitude!, lng: item.longitude! };
+      path.push(position);
+      bounds.extend(position);
+
+      const isSelected = item.id === selectedId || Boolean(item.isSelected);
+      const size = isSelected ? 38 : 30;
+      const badge = item.badgeText || '•';
+
+      const marker = new gmaps.Marker({
+        position,
+        map,
+        title: item.title,
+        zIndex: isSelected ? 100 : 10,
+        label: {
+          text: badge,
+          color: isSelected ? '#fefae0' : '#01472e',
+          fontWeight: '700',
+          fontSize: '11px',
+        },
+        icon: {
+          url: buildMarkerSvgDataUrl(isSelected),
+          scaledSize: new gmaps.Size(size, size),
+          anchor: new gmaps.Point(size / 2, size / 2),
+        },
+      });
+
+      const directionsHref = buildGoogleMapsDirectionsUrl({
+        latitude: item.latitude,
+        longitude: item.longitude,
+        coordinatesVerified: true,
+        address: item.subtitle || item.title,
+        originLat: userGps?.latitude ?? null,
+        originLng: userGps?.longitude ?? null,
+      });
+
+      const infoWindow = new gmaps.InfoWindow({
+        content: `<div style="font-family:Inter,sans-serif;color:#01472e;padding:4px 2px;max-width:240px;">
+          <div style="font-weight:700;font-size:13px;">${escapeHtml(item.title)}</div>
+          ${item.subtitle ? `<div style="font-size:11px;margin-top:2px;opacity:0.8;">${escapeHtml(item.subtitle)}</div>` : ''}
+          <a href="${escapeHtml(directionsHref)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-top:6px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.08em;color:#01472e;text-decoration:underline;">Get Directions</a>
+        </div>`,
+      });
+
+      marker.addListener('click', () => {
+        if (googleInfoRef.current) googleInfoRef.current.close();
+        googleInfoRef.current = infoWindow;
+        infoWindow.open({ anchor: marker, map });
+        onSelectMarker?.(item.id);
+      });
+
+      googleMarkersRef.current.push(marker);
+    }
+
+    if (drawPolyline && path.length > 1) {
+      googlePolyRef.current = new gmaps.Polyline({
+        path,
+        geodesic: true,
+        strokeColor: '#01472e',
+        strokeOpacity: 0.78,
+        strokeWeight: 3,
+        map,
+      });
+    }
+
+    if (userGps) {
+      const gpsPos = { lat: userGps.latitude, lng: userGps.longitude };
+      bounds.extend(gpsPos);
+      const gpsMarker = new gmaps.Marker({
+        position: gpsPos,
+        map,
+        title: 'Your Current GPS Position',
+        zIndex: 200,
+        label: {
+          text: 'GPS',
+          color: '#fefae0',
+          fontWeight: '700',
+          fontSize: '9px',
+        },
+        icon: {
+          url: buildMarkerSvgDataUrl(true),
+          scaledSize: new gmaps.Size(28, 28),
+          anchor: new gmaps.Point(14, 14),
+        },
+      });
+      googleMarkersRef.current.push(gpsMarker);
+    }
+
+    const totalPoints = path.length + (userGps ? 1 : 0);
+    if (totalPoints === 1) {
+      map.setCenter(path[0] || { lat: userGps!.latitude, lng: userGps!.longitude });
+      map.setZoom(14);
+    } else if (totalPoints > 1) {
+      map.fitBounds(bounds, 48);
+    }
+  }, [providerMode, markers, selectedId, onSelectMarker, userGps, drawPolyline]);
+
+  // 4. Render markers onto Leaflet fallback
+  useEffect(() => {
+    if (providerMode !== 'leaflet') return;
+    const map = leafletMapRef.current;
+    const group = leafletGroupRef.current;
     if (!map || !group) return;
 
     group.clearLayers();
@@ -94,14 +315,14 @@ export function InteractiveMap({
           font-size:11px;
           box-shadow:0 8px 18px rgba(1,71,46,0.28);
           cursor:pointer;
-        ">${badge || '•'}</div>`,
+        ">${escapeHtml(badge || '•')}</div>`,
         iconSize: [isSelected ? 36 : 28, isSelected ? 36 : 28],
         iconAnchor: [isSelected ? 18 : 14, isSelected ? 18 : 14],
       });
 
       const marker = L.marker(pos, { icon });
       marker.bindTooltip(
-        `<div style="font-family:Inter,sans-serif;font-size:12px;"><strong>${item.title}</strong>${item.subtitle ? `<br/><span>${item.subtitle}</span>` : ''}</div>`,
+        `<div style="font-family:Inter,sans-serif;font-size:12px;"><strong>${escapeHtml(item.title)}</strong>${item.subtitle ? `<br/><span>${escapeHtml(item.subtitle)}</span>` : ''}</div>`,
         { direction: 'top', offset: [0, -10] },
       );
       marker.on('click', () => {
@@ -143,19 +364,30 @@ export function InteractiveMap({
       const bounds = L.latLngBounds(latLngs);
       map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
     }
-  }, [markers, selectedId, onSelectMarker, userGps, drawPolyline]);
+  }, [providerMode, markers, selectedId, onSelectMarker, userGps, drawPolyline]);
 
   const unverifiedCount = markers.filter((m) => !m.coordinatesVerified).length;
 
   return (
     <div className="relative overflow-hidden rounded-[2rem] border border-[#01472e]/15 bg-[#e9edc9] editorial-shadow">
       <div ref={containerRef} className={`w-full ${heightClass} z-10`} />
+      {googleLoadError && (
+        <div className="border-t border-[#7c2d12]/25 bg-[#fefae0] px-4 py-1.5 text-[11px] text-[#7c2d12]">
+          {googleLoadError}
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#01472e]/10 bg-[#fefae0]/95 px-4 py-2 text-[11px] text-[#01472e]/80">
         <span>
           Pinned {markers.length - unverifiedCount} verified location(s)
           {unverifiedCount > 0 ? ` · ${unverifiedCount} omitted (unverified coordinates)` : ''}
         </span>
         <span className="font-semibold uppercase tracking-[0.1em]">
+          {providerMode === 'google'
+            ? 'Map: Google Maps'
+            : providerMode === 'google_loading'
+              ? 'Loading Google Maps...'
+              : 'Map: OpenStreetMap'}
+          {' · '}
           {userGps ? 'Live GPS Active' : 'GPS Inactive'}
         </span>
       </div>
