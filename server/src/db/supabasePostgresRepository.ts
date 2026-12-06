@@ -325,6 +325,9 @@ export class SupabasePostgresRepository implements SamadhanRepository {
         })
         .select('*')
         .single();
+      if (orgInsErr?.code === '23505') {
+        throw new Error('ORGANIZATION_ALREADY_EXISTS');
+      }
       assertNoDbError(orgInsErr, 'registerUser_insertOrg');
       orgId = String((orgRow as { id: string }).id);
 
@@ -889,6 +892,22 @@ export class SupabasePostgresRepository implements SamadhanRepository {
 
     if (insErr) {
       if (insErr.code === '23505') {
+        if (insertPayload.external_place_id) {
+          const { data: extDup } = await this.admin
+            .from('businesses')
+            .select('*')
+            .eq('organization_id', organizationId)
+            .eq('external_place_id', insertPayload.external_place_id)
+            .limit(1)
+            .maybeSingle();
+          if (extDup) {
+            return {
+              business: this.mapBusiness(extDup as Record<string, unknown>),
+              duplicatePrevented: true,
+              duplicateReason: 'External place ID already exists in organization',
+            };
+          }
+        }
         const { data: dupRow } = await this.admin
           .from('businesses')
           .select('*')

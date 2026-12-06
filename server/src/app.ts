@@ -9,7 +9,7 @@ import { createSupabaseAdminClient, createSupabaseAnonClient } from './db/supaba
 import { SupabasePostgresRepository } from './db/supabasePostgresRepository.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
-import { createApiRateLimiter } from './middleware/rateLimit.js';
+import { createRateLimitSubsystem } from './middleware/rateLimit.js';
 import { createAdminRouter } from './routes/admin.js';
 import { createAnalyticsRouter } from './routes/analytics.js';
 import { createAuthRouter } from './routes/auth.js';
@@ -49,7 +49,6 @@ export function createApp(options: CreateAppOptions = {}) {
   if (options.repository) {
     repository = options.repository;
   } else if (options.storeOptions !== undefined) {
-    // Explicit storeOptions (e.g. persistPath: null) uses isolated LocalJsonRepository for unit tests
     repository = new LocalJsonRepository(options.storeOptions);
   } else if (supabaseAdmin) {
     repository = new SupabasePostgresRepository(supabaseAdmin, supabaseAnon);
@@ -57,9 +56,14 @@ export function createApp(options: CreateAppOptions = {}) {
     repository = new LocalJsonRepository();
   }
 
+  const rateLimitSubsystem = createRateLimitSubsystem(config, options.disableRateLimit);
   const requireAuth = createAuthMiddleware(repository, config, supabaseAdmin);
 
   const app = express();
+
+  if (config.trustProxy !== false) {
+    app.set('trust proxy', config.trustProxy);
+  }
 
   app.use(helmet());
   app.use(
@@ -77,7 +81,7 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use(express.json({ limit: '1mb' }));
 
   if (!options.disableRateLimit) {
-    app.use('/api', createApiRateLimiter(config));
+    app.use('/api', rateLimitSubsystem.apiLimiter);
   }
 
   app.get('/api/health', (_req, res) => {
@@ -88,6 +92,28 @@ export function createApp(options: CreateAppOptions = {}) {
       timestamp: new Date().toISOString(),
       databaseMode: repository.mode,
       configuredMode: status.database.mode,
+      rateLimitStore: rateLimitSubsystem.storeType,
+    });
+  });
+
+  app.get('/api/health/ready', async (_req, res) => {
+    if (repository.mode === 'supabase' && supabaseAdmin) {
+      const { error } = await supabaseAdmin.from('roles').select('key').limit(1);
+      if (error) {
+        res.status(503).json({
+          status: 'degraded',
+          databaseConnected: false,
+          timestamp: new Date().toISOString(),
+        });
+        return;
+      }
+    }
+    res.json({
+      status: 'ready',
+      databaseMode: repository.mode,
+      databaseConnected: true,
+      rateLimitStore: rateLimitSubsystem.storeType,
+      timestamp: new Date().toISOString(),
     });
   });
 
@@ -114,7 +140,16 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  app.use('/api/auth', createAuthRouter(repository, config, requireAuth, options.disableRateLimit));
+  app.use(
+    '/api/auth',
+    createAuthRouter(
+      repository,
+      config,
+      requireAuth,
+      options.disableRateLimit,
+      rateLimitSubsystem.authLimiter,
+    ),
+  );
   app.use('/api/integrations', requireAuth, createIntegrationsRouter(config));
   app.use('/api/dashboard', requireAuth, createDashboardRouter(repository));
   app.use('/api/businesses', requireAuth, createBusinessesRouter(repository));
@@ -133,5 +168,12 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.use(errorHandler);
 
-  return { app, repository, config, supabaseAdmin, supabaseAnon };
+  return {
+    app,
+    repository,
+    config,
+    supabaseAdmin,
+    supabaseAnon,
+    close: rateLimitSubsystem.close,
+  };
 }

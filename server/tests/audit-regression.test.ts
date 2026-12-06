@@ -14,9 +14,13 @@ function makeResendConfiguredApp() {
       port: 0,
       nodeEnv: 'test',
       corsOrigins: ['http://localhost:5173'],
+      trustProxy: false,
       jwtSecret: 'test-jwt-secret-samadhan-audit-regression',
       rateLimitWindowMs: 60000,
       rateLimitMax: 1000,
+      rateLimitStore: 'memory',
+      redisUrl: '',
+      allowInMemoryRateLimit: false,
       supabaseUrl: '',
       supabaseAnonKey: '',
       supabaseServiceRoleKey: '',
@@ -45,14 +49,42 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
     vi.unstubAllEnvs();
   });
 
-  it('requires a strong JWT_SECRET in production configuration', () => {
+  it('requires strong JWT_SECRET, explicit CORS_ORIGIN, and shared Redis store (or explicit staging override) in production', () => {
     vi.stubEnv('NODE_ENV', 'production');
     vi.stubEnv('JWT_SECRET', '');
     expect(() => loadConfig()).toThrow(/JWT_SECRET/);
+
+    vi.stubEnv('JWT_SECRET', 'prod-secret-at-least-32-characters-long-1234');
+    vi.stubEnv('CORS_ORIGIN', '');
+    expect(() => loadConfig()).toThrow(/CORS_ORIGIN/);
+
+    vi.stubEnv('CORS_ORIGIN', 'https://staging.samadhan.example');
+    vi.stubEnv('REDIS_URL', '');
+    vi.stubEnv('ALLOW_IN_MEMORY_RATE_LIMIT', 'false');
+    expect(() => loadConfig()).toThrow(/Shared Redis rate-limit store/);
+
+    vi.stubEnv('ALLOW_IN_MEMORY_RATE_LIMIT', 'true');
+    const stagingCfg = loadConfig();
+    expect(stagingCfg.rateLimitStore).toBe('memory');
+    expect(stagingCfg.trustProxy).toBe(1);
   });
 
-  it('keeps online Google Places listings as newly_listed_online and handles 429 quota errors', async () => {
-    const adapter = new GooglePlacesAdapter('fake-places-key');
+  it('validates Google Places config, handles timeouts/429/errors, and preserves missing contact fields', async () => {
+    const invalidAdapter = new GooglePlacesAdapter('your-placeholder-key');
+    expect(invalidAdapter.isConfigured()).toBe(false);
+    const unconf = await invalidAdapter.discover({
+      organizationId: 'org_apex',
+      country: 'India',
+      state: 'Karnataka',
+      city: 'Bengaluru',
+      radiusKm: 5,
+      categories: ['Retail Shops'],
+      includeAllCategories: false,
+    });
+    expect(unconf.configured).toBe(false);
+
+    const adapter = new GooglePlacesAdapter('AIzaSyValidLengthMockKey12345');
+    expect(adapter.isConfigured()).toBe(true);
 
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
       new Response(
@@ -62,8 +94,9 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
               id: 'gp_1',
               displayName: { text: 'Koramangala Artisan Bakery' },
               formattedAddress: '99 80 Feet Rd, Koramangala',
-              location: { latitude: 12.935, longitude: 77.625 },
+              // Missing location & contact fields intentionally
               businessStatus: 'OPERATIONAL',
+              googleMapsUri: 'https://maps.google.com/?cid=123',
             },
           ],
         }),
@@ -82,9 +115,13 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
     });
     expect(okResult.candidates).toHaveLength(1);
     expect(okResult.candidates[0].discoveryState).toBe('newly_listed_online');
+    expect(okResult.candidates[0].email).toBeNull();
+    expect(okResult.candidates[0].phone).toBeNull();
+    expect(okResult.candidates[0].coordinatesVerified).toBe(false);
+    expect(okResult.candidates[0].sourceReferenceUrl).toBe('https://maps.google.com/?cid=123');
 
     vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response('Quota exceeded', { status: 429 }),
+      new Response('Quota exceeded', { status: 429, headers: { 'Retry-After': '30' } }),
     );
     const quotaResult = await adapter.discover({
       organizationId: 'org_apex',
@@ -95,8 +132,34 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
       categories: ['Restaurants & Cafes'],
       includeAllCategories: false,
     });
-    expect(quotaResult.statusMessage).toMatch(/429|quota/i);
+    expect(quotaResult.statusMessage).toMatch(/429.*30s/i);
     expect(quotaResult.candidates).toHaveLength(0);
+
+    const timeoutErr = new Error('The operation timed out');
+    timeoutErr.name = 'TimeoutError';
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(timeoutErr);
+    const timeoutResult = await adapter.discover({
+      organizationId: 'org_apex',
+      country: 'India',
+      state: 'Karnataka',
+      city: 'Bengaluru',
+      radiusKm: 5,
+      categories: ['Restaurants & Cafes'],
+      includeAllCategories: false,
+    });
+    expect(timeoutResult.statusMessage).toMatch(/timed out/i);
+  });
+
+  it('exposes liveness and readiness health endpoints', async () => {
+    const { app } = makeResendConfiguredApp();
+    const live = await invokeApp(app, 'GET', '/api/health');
+    expect(live.status).toBe(200);
+    expect(live.body.status).toBe('ok');
+
+    const ready = await invokeApp(app, 'GET', '/api/health/ready');
+    expect(ready.status).toBe(200);
+    expect(ready.body.status).toBe('ready');
+    expect(ready.body.databaseConnected).toBe(true);
   });
 
   it('refuses to silently fall back to JSON storage in production without Supabase credentials', () => {
@@ -107,9 +170,13 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
           port: 4000,
           nodeEnv: 'production',
           corsOrigins: ['https://app.samadhan.example'],
+          trustProxy: 1,
           jwtSecret: 'prod-secret-at-least-32-characters-long-1234',
           rateLimitWindowMs: 60000,
           rateLimitMax: 100,
+          rateLimitStore: 'memory',
+          redisUrl: '',
+          allowInMemoryRateLimit: true,
           supabaseUrl: '',
           supabaseAnonKey: '',
           supabaseServiceRoleKey: '',

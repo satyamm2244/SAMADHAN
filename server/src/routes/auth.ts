@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { loginSchema, registerSchema } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
 import type { SamadhanRepository } from '../db/repository.js';
@@ -14,11 +14,12 @@ export function createAuthRouter(
   config: AppConfig,
   requireAuth: ReturnType<typeof import('../middleware/auth.js').createAuthMiddleware>,
   disableRateLimit = false,
+  customAuthLimiter?: RequestHandler,
 ) {
   const router = Router();
-  const authLimiter = disableRateLimit
-    ? (_req: unknown, _res: unknown, next: () => void) => next()
-    : createAuthRateLimiter();
+  const authLimiter: RequestHandler = disableRateLimit
+    ? (_req, _res, next) => next()
+    : customAuthLimiter || createAuthRateLimiter();
 
   router.post(
     '/register',

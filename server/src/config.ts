@@ -9,9 +9,13 @@ export interface AppConfig {
   port: number;
   nodeEnv: string;
   corsOrigins: string[];
+  trustProxy: boolean | number;
   jwtSecret: string;
   rateLimitWindowMs: number;
   rateLimitMax: number;
+  rateLimitStore: 'memory' | 'redis';
+  redisUrl: string;
+  allowInMemoryRateLimit: boolean;
   supabaseUrl: string;
   supabaseAnonKey: string;
   supabaseServiceRoleKey: string;
@@ -38,11 +42,58 @@ export function loadConfig(): AppConfig {
   const devFallbackSecret = 'samadhan-local-dev-secret-change-before-production-deployment';
   const jwtSecret = process.env.JWT_SECRET || devFallbackSecret;
 
-  if (nodeEnv === 'production' && (!process.env.JWT_SECRET || jwtSecret === devFallbackSecret || jwtSecret.length < 32)) {
+  if (
+    nodeEnv === 'production' &&
+    (!process.env.JWT_SECRET || jwtSecret === devFallbackSecret || jwtSecret.length < 32)
+  ) {
     throw new Error(
       'FATAL: JWT_SECRET must be set to a strong (>=32 chars) random secret in production.',
     );
   }
+
+  const corsOrigins = rawCors.split(',').map((s) => s.trim()).filter(Boolean);
+  if (nodeEnv === 'production' && (!process.env.CORS_ORIGIN || corsOrigins.includes('*'))) {
+    throw new Error(
+      'FATAL: CORS_ORIGIN must be explicitly set to allowed origin URL(s) (never "*") in production.',
+    );
+  }
+
+  const redisUrl = (process.env.REDIS_URL || '').trim();
+  const allowInMemoryRateLimit = process.env.ALLOW_IN_MEMORY_RATE_LIMIT === 'true';
+  const storeEnv = (process.env.RATE_LIMIT_STORE || '').toLowerCase();
+  let rateLimitStore: 'memory' | 'redis' =
+    storeEnv === 'redis'
+      ? 'redis'
+      : storeEnv === 'memory'
+        ? 'memory'
+        : nodeEnv === 'production'
+          ? 'redis'
+          : 'memory';
+
+  if (rateLimitStore === 'redis' && !redisUrl) {
+    if (allowInMemoryRateLimit && storeEnv !== 'redis') {
+      rateLimitStore = 'memory';
+      console.warn(
+        '[SAMADHAN Warning] Running with in-memory rate limiting (ALLOW_IN_MEMORY_RATE_LIMIT=true). Not suitable for multi-instance production.',
+      );
+    } else {
+      throw new Error(
+        'FATAL: Shared Redis rate-limit store is required when RATE_LIMIT_STORE=redis or NODE_ENV=production. Set REDIS_URL, or set ALLOW_IN_MEMORY_RATE_LIMIT=true for single-instance staging only.',
+      );
+    }
+  }
+
+  const rawTrustProxy = (process.env.TRUST_PROXY || '').trim().toLowerCase();
+  const trustProxy: boolean | number =
+    rawTrustProxy === 'false'
+      ? false
+      : rawTrustProxy === 'true'
+        ? true
+        : rawTrustProxy
+          ? Number(rawTrustProxy) || 1
+          : nodeEnv === 'production'
+            ? 1
+            : false;
 
   const emailProviderRaw = (process.env.EMAIL_PROVIDER || 'none').toLowerCase();
   const emailProvider =
@@ -51,10 +102,14 @@ export function loadConfig(): AppConfig {
   return {
     port: Number(process.env.PORT || 4000),
     nodeEnv,
-    corsOrigins: rawCors.split(',').map((s) => s.trim()).filter(Boolean),
+    corsOrigins,
+    trustProxy,
     jwtSecret,
     rateLimitWindowMs: Number(process.env.RATE_LIMIT_WINDOW_MS || 15 * 60 * 1000),
     rateLimitMax: Number(process.env.RATE_LIMIT_MAX || 500),
+    rateLimitStore,
+    redisUrl,
+    allowInMemoryRateLimit,
     supabaseUrl: process.env.SUPABASE_URL || '',
     supabaseAnonKey: process.env.SUPABASE_ANON_KEY || '',
     supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',

@@ -1,39 +1,83 @@
-# SAMADHAN Production Deployment Guide
+# SAMADHAN Staging & Production Deployment Guide
 
 ## Recommended Architecture
 - **Frontend (`client/`):** Vercel, Cloudflare Pages, or Netlify
 - **Backend (`server/`):** Render, Railway, Fly.io, AWS ECS, or Google Cloud Run
 - **Database & Auth:** Supabase (PostgreSQL + Row Level Security)
+- **Shared Rate-Limit Store:** Redis (Upstash, Redis Cloud, or managed ElastiCache)
 
 ---
 
 ## 1. Build Verification
-Before deploying, ensure the full workspace builds cleanly:
+Run all static checks, tests, and production bundles before deploying:
 ```bash
 npm install
+npm run typecheck
+npm run lint
+npm run test
 npm run build
 ```
 
-## 2. Deploy Database (Supabase)
-1. Create a Supabase project.
-2. Apply `supabase/migrations/0001_initial_schema.sql`, `0002_rls_policies.sql`, and `0003_seed_categories.sql`.
-3. Verify RLS policies are active across all tenant tables.
+---
 
-## 3. Deploy Backend (`server/`)
-- Build command: `npm run build --workspace=shared && npm run build --workspace=server`
-- Start command: `npm run start --workspace=server`
-- Required environment variables:
+## 2. Database Setup (Supabase)
+Apply all migrations in `supabase/migrations/` in exact numerical order via the Supabase SQL Editor or `supabase db push`:
+1. `0001_initial_schema.sql` — Tables, constraints, deduplication indexes, `updated_at` triggers.
+2. `0002_rls_policies.sql` — Organization-isolated Row Level Security policies.
+3. `0003_seed_categories.sql` — Standard roles, business categories, and discovery sources.
+4. `0004_organizations_unique_lower_name.sql` — Additive case-insensitive unique index on `lower(trim(organizations.name))`.
+
+---
+
+## 3. Rate Limiting Architecture
+- **Local Development & Isolated Tests:** Uses `express-rate-limit` default `MemoryStore` (`RATE_LIMIT_STORE=memory`).
+- **Multi-Instance Limitation:** `MemoryStore` keeps counters inside each Node.js process. Across *N* backend replicas, clients could consume up to *N × max* requests and counters reset on deploy/restart.
+- **Production / Multi-Instance Staging:** Uses `rate-limit-redis` + `redis` (`RATE_LIMIT_STORE=redis` + `REDIS_URL=redis://...` or `rediss://...`).
+- **Fail-Safe Guard:** When `NODE_ENV=production`, startup **fails immediately** if `REDIS_URL` is missing unless `ALLOW_IN_MEMORY_RATE_LIMIT=true` is explicitly set for a **single-instance staging** service.
+
+---
+
+## 4. Backend Staging / Production Deployment (`server/`)
+- **Build command:**
+  ```bash
+  npm run build --workspace=shared && npm run build --workspace=server
+  ```
+- **Start command:**
+  ```bash
+  npm run start --workspace=server
+  ```
+- **Health & Readiness Endpoints:**
+  - `GET /api/health` — Liveness probe (`status`, `databaseMode`, `rateLimitStore`, `timestamp`).
+  - `GET /api/health/ready` — Readiness probe verifying live Supabase database connectivity (`200` ready / `503` degraded).
+- **Required Backend Environment Variables (`NODE_ENV=production`):**
+  - `PORT=4000` (or platform-injected port)
   - `NODE_ENV=production`
-  - `PORT=4000`
-  - `CORS_ORIGIN=https://your-frontend-domain.vercel.app`
-  - `JWT_SECRET=<strong-64-char-random-secret>`
-  - `SUPABASE_URL`, `SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`
-  - Optional: `OPENAI_API_KEY`, `GOOGLE_PLACES_API_KEY`, `EMAIL_PROVIDER`, `RESEND_API_KEY`
+  - `CORS_ORIGIN=https://your-staging-frontend.vercel.app` *(exact origin(s), never `*`)*
+  - `TRUST_PROXY=1` *(required behind load balancers/reverse proxies so `req.ip` reflects client IP)*
+  - `JWT_SECRET=<at least 32 random chars, 64+ recommended>`
+  - `SUPABASE_URL=https://<project-ref>.supabase.co`
+  - `SUPABASE_ANON_KEY=<supabase-anon-key>`
+  - `SUPABASE_SERVICE_ROLE_KEY=<supabase-service-role-key>` *(backend only)*
+  - `REDIS_URL=rediss://...` *(or `ALLOW_IN_MEMORY_RATE_LIMIT=true` for single-instance staging only)*
+- **Optional External Provider Variables (Backend Only):**
+  - `GOOGLE_PLACES_API_KEY` — Enables live Google Places Text Search in AI Business Radar.
+  - `LICENSED_DIRECTORY_BASE_URL` & `LICENSED_DIRECTORY_API_KEY` — Partner commercial directory feed.
+  - `OPENAI_API_KEY` & `OPENAI_MODEL` — AI-assisted email copy generation.
+  - `EMAIL_PROVIDER=none` *(keep `none` in staging unless authorized outbound test domain is configured)*, `EMAIL_FROM_ADDRESS`, `RESEND_API_KEY`.
 
-## 4. Deploy Frontend (`client/`)
-- Root directory or build command: `npm run build --workspace=shared && npm run build --workspace=client`
-- Output directory: `client/dist`
-- Configure SPA rewrite (`/* -> /index.html`) for React Router deep links (e.g. `/businesses/:id`).
-- Environment variables:
-  - `VITE_API_URL=https://your-api-domain.com/api`
-  - `VITE_SUPABASE_URL` & `VITE_SUPABASE_ANON_KEY`
+---
+
+## 5. Frontend Staging / Production Deployment (`client/`)
+- **Build command:**
+  ```bash
+  npm run build --workspace=shared && npm run build --workspace=client
+  ```
+- **Output directory:** `client/dist`
+- **SPA Rewrite:** Route `/*` → `/index.html` for React Router paths (e.g. `/businesses/:id`, `/leads`).
+- **Frontend Environment Variables (Public Only):**
+  - `VITE_API_URL=https://your-staging-api.onrender.com/api`
+  - `VITE_SUPABASE_URL=https://<project-ref>.supabase.co`
+  - `VITE_SUPABASE_ANON_KEY=<supabase-anon-key>`
+  - Optional: `VITE_GOOGLE_MAPS_API_KEY` or `VITE_MAPBOX_ACCESS_TOKEN`
+
+> **Secret Exposure Checklist:** Never place `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, `REDIS_URL`, `OPENAI_API_KEY`, `GOOGLE_PLACES_API_KEY`, or `RESEND_API_KEY` in `VITE_*` variables or client code.
