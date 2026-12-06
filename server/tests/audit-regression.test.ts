@@ -99,9 +99,43 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
     expect(quotaResult.candidates).toHaveLength(0);
   });
 
-  it('does not falsely merge distinct units/suites at identical mall coordinates', () => {
-    const { store } = makeResendConfiguredApp();
-    const existing = store.searchBusinesses('org_apex', {});
+  it('refuses to silently fall back to JSON storage in production without Supabase credentials', () => {
+    expect(() =>
+      createApp({
+        disableRateLimit: true,
+        config: {
+          port: 4000,
+          nodeEnv: 'production',
+          corsOrigins: ['https://app.samadhan.example'],
+          jwtSecret: 'prod-secret-at-least-32-characters-long-1234',
+          rateLimitWindowMs: 60000,
+          rateLimitMax: 100,
+          supabaseUrl: '',
+          supabaseAnonKey: '',
+          supabaseServiceRoleKey: '',
+          openaiApiKey: '',
+          openaiModel: 'gpt-4o-mini',
+          googlePlacesApiKey: '',
+          licensedDirectoryApiKey: '',
+          licensedDirectoryBaseUrl: '',
+          emailProvider: 'none',
+          emailFromAddress: '',
+          emailFromName: 'SAMADHAN',
+          resendApiKey: '',
+          awsRegion: '',
+          awsAccessKeyId: '',
+          awsSecretAccessKey: '',
+          googleMapsApiKey: '',
+          mapboxAccessToken: '',
+          routesOptimizationProvider: 'none',
+        },
+      }),
+    ).toThrow(/SUPABASE_URL.*Refusing to fall back to JSON storage/);
+  });
+
+  it('does not falsely merge distinct units/suites at identical mall coordinates', async () => {
+    const { repository } = makeResendConfiguredApp();
+    const existing = await repository.searchBusinesses('org_apex', {});
     const unit101 = {
       ...existing[0],
       id: 'biz_mall_1',

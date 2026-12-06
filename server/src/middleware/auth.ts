@@ -3,7 +3,7 @@ import type { NextFunction, Request, Response } from 'express';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { UserProfile } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
-import { sanitizeUser, type SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 
 export interface AuthenticatedRequest extends Request {
   user?: UserProfile;
@@ -71,46 +71,53 @@ export function verifyAuthToken(token: string, secret: string): JwtPayload | nul
 }
 
 export function createAuthMiddleware(
-  store: SamadhanStore,
+  repo: SamadhanRepository,
   config: AppConfig,
   supabase: SupabaseClient | null,
 ) {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication token is required' });
-      return;
-    }
-
-    const token = authHeader.slice('Bearer '.length).trim();
-    const localPayload = verifyAuthToken(token, config.jwtSecret);
-    if (localPayload) {
-      const user = store.findUserById(localPayload.sub);
-      if (!user || !user.isActive) {
-        res.status(401).json({ error: 'Invalid or deactivated account' });
+    try {
+      const authHeader = req.headers.authorization;
+      if (!authHeader || !authHeader.startsWith('Bearer ')) {
+        res.status(401).json({ error: 'Authentication token is required' });
         return;
       }
-      req.user = sanitizeUser(user);
-      next();
-      return;
-    }
 
-    if (supabase) {
-      try {
-        const { data, error } = await supabase.auth.getUser(token);
-        if (!error && data.user?.email) {
-          const user = store.findUserByEmail(data.user.email);
-          if (user && user.isActive) {
-            req.user = sanitizeUser(user);
-            next();
-            return;
-          }
+      const token = authHeader.slice('Bearer '.length).trim();
+
+      const localPayload = verifyAuthToken(token, config.jwtSecret);
+      if (localPayload) {
+        const user = await repo.findUserById(localPayload.sub);
+        if (!user || !user.isActive) {
+          res.status(401).json({ error: 'Invalid or deactivated account' });
+          return;
         }
-      } catch {
-        // Fall through to 401
+        req.user = user;
+        next();
+        return;
       }
-    }
 
-    res.status(401).json({ error: 'Invalid or expired authentication token' });
+      if (supabase) {
+        try {
+          const { data, error } = await supabase.auth.getUser(token);
+          if (!error && data.user) {
+            const user =
+              (await repo.findUserById(data.user.id)) ||
+              (data.user.email ? await repo.findUserByEmail(data.user.email) : null);
+            if (user && user.isActive) {
+              req.user = user;
+              next();
+              return;
+            }
+          }
+        } catch {
+          // Fall through to 401
+        }
+      }
+
+      res.status(401).json({ error: 'Invalid or expired authentication token' });
+    } catch (err) {
+      next(err);
+    }
   };
 }

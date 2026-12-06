@@ -1,29 +1,40 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { userRoleSchema } from '@samadhan/shared';
-import type { SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { validateBody } from '../middleware/validate.js';
 
-export function createAdminRouter(store: SamadhanStore) {
+export function createAdminRouter(repo: SamadhanRepository) {
   const router = Router();
 
   router.get(
     '/organizations',
     requireRole('super_admin', 'organization_admin'),
-    (req: AuthenticatedRequest, res) => {
-      res.json({ organizations: store.listOrganizations(req.user!) });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        res.json({ organizations: await repo.listOrganizations(req.user!) });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
   router.get(
     '/members',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
-    (req: AuthenticatedRequest, res) => {
-      res.json({
-        members: store.listUsersForOrganization(req.user!.organizationId, req.user!.role),
-      });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        res.json({
+          members: await repo.listUsersForOrganization(
+            req.user!.organizationId,
+            req.user!.role,
+          ),
+        });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
@@ -37,18 +48,19 @@ export function createAdminRouter(store: SamadhanStore) {
         isActive: z.boolean().optional(),
       }),
     ),
-    (req: AuthenticatedRequest, res, next) => {
+    async (req: AuthenticatedRequest, res, next) => {
       try {
         if (
           req.user!.role === 'sales_manager' &&
           (req.body.role !== undefined || req.body.isActive !== undefined)
         ) {
           res.status(403).json({
-            error: 'Sales Managers can assign territories but only Organization Admins or Super Admins can change roles or account activation.',
+            error:
+              'Sales Managers can assign territories but only Organization Admins or Super Admins can change roles or account activation.',
           });
           return;
         }
-        const updated = store.updateMemberRoleAndAreas(
+        const updated = await repo.updateMemberRoleAndAreas(
           req.user!.organizationId,
           String(req.params.id),
           req.body,
@@ -68,10 +80,14 @@ export function createAdminRouter(store: SamadhanStore) {
   router.get(
     '/audit-logs',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
-    (req: AuthenticatedRequest, res) => {
-      res.json({
-        logs: store.listActivityLogs(req.user!.organizationId, req.user!.role),
-      });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        res.json({
+          logs: await repo.listActivityLogs(req.user!.organizationId, req.user!.role),
+        });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 

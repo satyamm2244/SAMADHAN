@@ -1,32 +1,50 @@
 import { Router } from 'express';
-import type { SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 
-export function createNotificationsRouter(store: SamadhanStore) {
+export function createNotificationsRouter(repo: SamadhanRepository) {
   const router = Router();
 
-  router.get('/', (req: AuthenticatedRequest, res) => {
-    const notifications = store.listNotifications(req.user!.organizationId, req.user!.id);
-    const unreadCount = notifications.filter((n) => !n.isRead).length;
-    res.json({ notifications, unreadCount });
-  });
-
-  router.patch('/:id/read', (req: AuthenticatedRequest, res) => {
-    const updated = store.markNotificationRead(
-      req.user!.organizationId,
-      req.user!.id,
-      String(req.params.id),
-    );
-    if (!updated) {
-      res.status(404).json({ error: 'Notification not found.' });
-      return;
+  router.get('/', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const notifications = await repo.listNotifications(
+        req.user!.organizationId,
+        req.user!.id,
+      );
+      const unreadCount = notifications.filter((n) => !n.isRead).length;
+      res.json({ notifications, unreadCount });
+    } catch (err) {
+      next(err);
     }
-    res.json({ notification: updated });
   });
 
-  router.post('/read-all', (req: AuthenticatedRequest, res) => {
-    const count = store.markAllNotificationsRead(req.user!.organizationId, req.user!.id);
-    res.json({ markedCount: count });
+  router.patch('/:id/read', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const updated = await repo.markNotificationRead(
+        req.user!.organizationId,
+        req.user!.id,
+        String(req.params.id),
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'Notification not found.' });
+        return;
+      }
+      res.json({ notification: updated });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/read-all', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const count = await repo.markAllNotificationsRead(
+        req.user!.organizationId,
+        req.user!.id,
+      );
+      res.json({ markedCount: count });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

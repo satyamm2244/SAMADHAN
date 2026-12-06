@@ -1,25 +1,33 @@
 import { Router } from 'express';
 import { createVisitSchema, updateVisitSchema } from '@samadhan/shared';
-import type { SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { validateBody } from '../middleware/validate.js';
 
-export function createFieldOpsRouter(store: SamadhanStore) {
+export function createFieldOpsRouter(repo: SamadhanRepository) {
   const router = Router();
 
-  router.get('/agents', (req: AuthenticatedRequest, res) => {
-    const agents = store.listAgentsForOrganization(req.user!.organizationId);
-    res.json({ agents });
-  });
-
-  router.get('/visits', (req: AuthenticatedRequest, res) => {
-    const visits = store.listVisits(req.user!.organizationId, req.user!);
-    res.json({ visits });
-  });
-
-  router.post('/visits', validateBody(createVisitSchema), (req: AuthenticatedRequest, res, next) => {
+  router.get('/agents', async (req: AuthenticatedRequest, res, next) => {
     try {
-      const visit = store.createVisit(req.user!.organizationId, req.body, req.user!);
+      const agents = await repo.listAgentsForOrganization(req.user!.organizationId);
+      res.json({ agents });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/visits', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const visits = await repo.listVisits(req.user!.organizationId, req.user!);
+      res.json({ visits });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/visits', validateBody(createVisitSchema), async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const visit = await repo.createVisit(req.user!.organizationId, req.body, req.user!);
       res.status(201).json({ visit });
     } catch (err) {
       next(err);
@@ -29,9 +37,9 @@ export function createFieldOpsRouter(store: SamadhanStore) {
   router.patch(
     '/visits/:id',
     validateBody(updateVisitSchema),
-    (req: AuthenticatedRequest, res, next) => {
+    async (req: AuthenticatedRequest, res, next) => {
       try {
-        const visit = store.updateVisit(
+        const visit = await repo.updateVisit(
           req.user!.organizationId,
           String(req.params.id),
           req.body,

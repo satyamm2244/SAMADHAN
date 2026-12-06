@@ -12,3 +12,15 @@ export function createSupabaseAdminClient(config: AppConfig): SupabaseClient | n
     },
   });
 }
+
+export function createSupabaseAnonClient(config: AppConfig): SupabaseClient | null {
+  if (!config.supabaseUrl || !config.supabaseAnonKey) {
+    return null;
+  }
+  return createClient(config.supabaseUrl, config.supabaseAnonKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+  });
+}

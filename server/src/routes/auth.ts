@@ -1,8 +1,7 @@
 import { Router } from 'express';
 import { loginSchema, registerSchema } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
-import { verifyPassword } from '../db/seedData.js';
-import { sanitizeUser, type SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 import {
   signAuthToken,
   type AuthenticatedRequest,
@@ -11,7 +10,7 @@ import { validateBody } from '../middleware/validate.js';
 import { createAuthRateLimiter } from '../middleware/rateLimit.js';
 
 export function createAuthRouter(
-  store: SamadhanStore,
+  repo: SamadhanRepository,
   config: AppConfig,
   requireAuth: ReturnType<typeof import('../middleware/auth.js').createAuthMiddleware>,
   disableRateLimit = false,
@@ -25,10 +24,10 @@ export function createAuthRouter(
     '/register',
     authLimiter,
     validateBody(registerSchema),
-    (req, res, next) => {
+    async (req, res, next) => {
       try {
-        const result = store.registerUser(req.body);
-        const token = signAuthToken(result.user, config.jwtSecret);
+        const result = await repo.registerUser(req.body);
+        const token = result.token || signAuthToken(result.user, config.jwtSecret);
         res.status(201).json({
           token,
           user: result.user,
@@ -44,23 +43,20 @@ export function createAuthRouter(
     '/login',
     authLimiter,
     validateBody(loginSchema),
-    (req, res) => {
-      const { email, password } = req.body as { email: string; password: string };
-      const user = store.findUserByEmail(email);
-      if (!user || !user.isActive) {
-        res.status(401).json({ error: 'Invalid email or password.' });
-        return;
-      }
+    async (req, res, next) => {
+      try {
+        const { email, password } = req.body as { email: string; password: string };
+        const authResult = await repo.authenticateWithPassword(email, password);
+        if (!authResult) {
+          res.status(401).json({ error: 'Invalid email or password.' });
+          return;
+        }
 
-      const valid = verifyPassword(password, user.passwordHash, user.passwordSalt);
-      if (!valid) {
-        res.status(401).json({ error: 'Invalid email or password.' });
-        return;
+        const token = authResult.token || signAuthToken(authResult.user, config.jwtSecret);
+        res.json({ token, user: authResult.user });
+      } catch (err) {
+        next(err);
       }
-
-      const profile = sanitizeUser(user);
-      const token = signAuthToken(profile, config.jwtSecret);
-      res.json({ token, user: profile });
     },
   );
 

@@ -2,8 +2,11 @@ import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
 import { loadConfig, getIntegrationStatus, type AppConfig } from './config.js';
-import { SamadhanStore, type StoreOptions } from './db/store.js';
-import { createSupabaseAdminClient } from './db/supabase.js';
+import { LocalJsonRepository } from './db/localJsonRepository.js';
+import type { SamadhanRepository } from './db/repository.js';
+import type { StoreOptions } from './db/store.js';
+import { createSupabaseAdminClient, createSupabaseAnonClient } from './db/supabase.js';
+import { SupabasePostgresRepository } from './db/supabasePostgresRepository.js';
 import { createAuthMiddleware } from './middleware/auth.js';
 import { errorHandler } from './middleware/errorHandler.js';
 import { createApiRateLimiter } from './middleware/rateLimit.js';
@@ -23,14 +26,38 @@ import { createRoutesRouter } from './routes/routes.js';
 export interface CreateAppOptions {
   config?: AppConfig;
   storeOptions?: StoreOptions;
+  repository?: SamadhanRepository;
   disableRateLimit?: boolean;
 }
 
 export function createApp(options: CreateAppOptions = {}) {
   const config = options.config || loadConfig();
-  const store = new SamadhanStore(options.storeOptions);
-  const supabase = createSupabaseAdminClient(config);
-  const requireAuth = createAuthMiddleware(store, config, supabase);
+  const supabaseAdmin = createSupabaseAdminClient(config);
+  const supabaseAnon = createSupabaseAnonClient(config);
+
+  if (
+    config.nodeEnv === 'production' &&
+    !options.repository &&
+    (!supabaseAdmin || !supabaseAnon)
+  ) {
+    throw new Error(
+      'FATAL: SUPABASE_URL, SUPABASE_ANON_KEY, and SUPABASE_SERVICE_ROLE_KEY are required in production. Refusing to fall back to JSON storage.',
+    );
+  }
+
+  let repository: SamadhanRepository;
+  if (options.repository) {
+    repository = options.repository;
+  } else if (options.storeOptions !== undefined) {
+    // Explicit storeOptions (e.g. persistPath: null) uses isolated LocalJsonRepository for unit tests
+    repository = new LocalJsonRepository(options.storeOptions);
+  } else if (supabaseAdmin) {
+    repository = new SupabasePostgresRepository(supabaseAdmin, supabaseAnon);
+  } else {
+    repository = new LocalJsonRepository();
+  }
+
+  const requireAuth = createAuthMiddleware(repository, config, supabaseAdmin);
 
   const app = express();
 
@@ -59,37 +86,46 @@ export function createApp(options: CreateAppOptions = {}) {
       status: 'ok',
       service: 'samadhan-api',
       timestamp: new Date().toISOString(),
-      databaseMode: status.database.mode,
+      databaseMode: repository.mode,
+      configuredMode: status.database.mode,
     });
   });
 
-  app.get('/api/public/unsubscribe', (req, res) => {
-    const token = typeof req.query.token === 'string' ? req.query.token : '';
-    const verified = verifyUnsubscribeToken(token, config.jwtSecret);
-    if (!verified) {
-      res.status(400).json({ error: 'Invalid or expired unsubscribe token.' });
-      return;
+  app.get('/api/public/unsubscribe', async (req, res, next) => {
+    try {
+      const token = typeof req.query.token === 'string' ? req.query.token : '';
+      const verified = verifyUnsubscribeToken(token, config.jwtSecret);
+      if (!verified) {
+        res.status(400).json({ error: 'Invalid or expired unsubscribe token.' });
+        return;
+      }
+      await repository.addUnsubscribe(
+        verified.orgId,
+        verified.email,
+        'One-click email opt-out link',
+      );
+      res.json({
+        unsubscribed: true,
+        email: verified.email,
+        message: 'You have been unsubscribed from future outreach emails from this organization.',
+      });
+    } catch (err) {
+      next(err);
     }
-    store.addUnsubscribe(verified.orgId, verified.email, 'One-click email opt-out link');
-    res.json({
-      unsubscribed: true,
-      email: verified.email,
-      message: 'You have been unsubscribed from future outreach emails from this organization.',
-    });
   });
 
-  app.use('/api/auth', createAuthRouter(store, config, requireAuth, options.disableRateLimit));
+  app.use('/api/auth', createAuthRouter(repository, config, requireAuth, options.disableRateLimit));
   app.use('/api/integrations', requireAuth, createIntegrationsRouter(config));
-  app.use('/api/dashboard', requireAuth, createDashboardRouter(store));
-  app.use('/api/businesses', requireAuth, createBusinessesRouter(store));
-  app.use('/api/radar', requireAuth, createRadarRouter(store, config));
-  app.use('/api/leads', requireAuth, createLeadsRouter(store));
-  app.use('/api/field-ops', requireAuth, createFieldOpsRouter(store));
-  app.use('/api/routes', requireAuth, createRoutesRouter(store, config));
-  app.use('/api/campaigns', requireAuth, createCampaignsRouter(store, config));
-  app.use('/api/notifications', requireAuth, createNotificationsRouter(store));
-  app.use('/api/analytics', requireAuth, createAnalyticsRouter(store));
-  app.use('/api/admin', requireAuth, createAdminRouter(store));
+  app.use('/api/dashboard', requireAuth, createDashboardRouter(repository));
+  app.use('/api/businesses', requireAuth, createBusinessesRouter(repository));
+  app.use('/api/radar', requireAuth, createRadarRouter(repository, config));
+  app.use('/api/leads', requireAuth, createLeadsRouter(repository));
+  app.use('/api/field-ops', requireAuth, createFieldOpsRouter(repository));
+  app.use('/api/routes', requireAuth, createRoutesRouter(repository, config));
+  app.use('/api/campaigns', requireAuth, createCampaignsRouter(repository, config));
+  app.use('/api/notifications', requireAuth, createNotificationsRouter(repository));
+  app.use('/api/analytics', requireAuth, createAnalyticsRouter(repository));
+  app.use('/api/admin', requireAuth, createAdminRouter(repository));
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -97,5 +133,5 @@ export function createApp(options: CreateAppOptions = {}) {
 
   app.use(errorHandler);
 
-  return { app, store, config };
+  return { app, repository, config, supabaseAdmin, supabaseAnon };
 }

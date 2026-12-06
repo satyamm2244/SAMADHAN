@@ -6,7 +6,7 @@ import {
   unsubscribeSchema,
 } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
-import type { SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 import { generateEmailDraft } from '../integrations/ai/emailGenerator.js';
 import { ResendEmailAdapter } from '../integrations/email/resendAdapter.js';
 import { SesEmailAdapter } from '../integrations/email/sesAdapter.js';
@@ -49,7 +49,7 @@ export function verifyUnsubscribeToken(
   }
 }
 
-export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
+export function createCampaignsRouter(repo: SamadhanRepository, config: AppConfig) {
   const router = Router();
 
   const resendAdapter = new ResendEmailAdapter(config.resendApiKey, config.emailFromAddress);
@@ -63,20 +63,28 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
   router.get(
     '/',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
-    (req: AuthenticatedRequest, res) => {
-      res.json({
-        campaigns: store.listCampaigns(req.user!.organizationId),
-      });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        res.json({
+          campaigns: await repo.listCampaigns(req.user!.organizationId),
+        });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
   router.get(
     '/unsubscribes/list',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
-    (req: AuthenticatedRequest, res) => {
-      res.json({
-        unsubscribes: store.listUnsubscribes(req.user!.organizationId),
-      });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        res.json({
+          unsubscribes: await repo.listUnsubscribes(req.user!.organizationId),
+        });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
@@ -84,26 +92,34 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
     '/unsubscribes',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
     validateBody(unsubscribeSchema),
-    (req: AuthenticatedRequest, res) => {
-      const record = store.addUnsubscribe(
-        req.user!.organizationId,
-        req.body.email,
-        req.body.reason,
-      );
-      res.status(201).json({ unsubscribe: record });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const record = await repo.addUnsubscribe(
+          req.user!.organizationId,
+          req.body.email,
+          req.body.reason,
+        );
+        res.status(201).json({ unsubscribe: record });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
   router.get(
     '/:id',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
-    (req: AuthenticatedRequest, res) => {
-      const detail = store.getCampaignDetail(req.user!.organizationId, String(req.params.id));
-      if (!detail) {
-        res.status(404).json({ error: 'Campaign not found.' });
-        return;
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const detail = await repo.getCampaignDetail(req.user!.organizationId, String(req.params.id));
+        if (!detail) {
+          res.status(404).json({ error: 'Campaign not found.' });
+          return;
+        }
+        res.json(detail);
+      } catch (err) {
+        next(err);
       }
-      res.json(detail);
     },
   );
 
@@ -129,9 +145,9 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
     '/',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
     validateBody(createCampaignSchema),
-    (req: AuthenticatedRequest, res, next) => {
+    async (req: AuthenticatedRequest, res, next) => {
       try {
-        const result = store.createCampaign(req.user!.organizationId, req.body, req.user!);
+        const result = await repo.createCampaign(req.user!.organizationId, req.body, req.user!);
         res.status(201).json(result);
       } catch (err) {
         next(err);
@@ -142,9 +158,9 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
   router.post(
     '/:id/approve',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
-    (req: AuthenticatedRequest, res, next) => {
+    async (req: AuthenticatedRequest, res, next) => {
       try {
-        const approved = store.approveCampaign(
+        const approved = await repo.approveCampaign(
           req.user!.organizationId,
           String(req.params.id),
           req.user!,
@@ -173,8 +189,7 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
               : null;
 
         if (!activeAdapter || !activeAdapter.isConfigured()) {
-          // Verify existence/approval first so unapproved campaigns still return approval required
-          const detail = store.getCampaignDetail(req.user!.organizationId, String(req.params.id));
+          const detail = await repo.getCampaignDetail(req.user!.organizationId, String(req.params.id));
           if (!detail) {
             res.status(404).json({ error: 'Campaign not found.' });
             return;
@@ -194,13 +209,13 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
           return;
         }
 
-        const { campaign, pendingRecipients } = store.beginCampaignDispatch(
+        const { campaign, pendingRecipients } = await repo.beginCampaignDispatch(
           req.user!.organizationId,
           String(req.params.id),
         );
 
         if (pendingRecipients.length === 0) {
-          store.revertCampaignDispatchLock(req.user!.organizationId, campaign.id);
+          await repo.revertCampaignDispatchLock(req.user!.organizationId, campaign.id);
           res.status(400).json({
             error: 'No eligible non-suppressed pending recipients in this campaign.',
           });
@@ -211,12 +226,12 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
           recipientId: string;
           success: boolean;
           suppressed?: boolean;
+          messageId?: string;
           error?: string;
         }> = [];
 
         for (const rec of pendingRecipients) {
-          // Re-verify live unsubscribe suppression immediately before dispatching each recipient
-          if (store.isEmailUnsubscribed(req.user!.organizationId, rec.email)) {
+          if (await repo.isEmailUnsubscribed(req.user!.organizationId, rec.email)) {
             results.push({
               recipientId: rec.id,
               success: false,
@@ -251,11 +266,12 @@ export function createCampaignsRouter(store: SamadhanStore, config: AppConfig) {
           results.push({
             recipientId: rec.id,
             success: sendResult.success,
+            messageId: sendResult.messageId,
             error: sendResult.error,
           });
         }
 
-        const updatedCampaign = store.finalizeCampaignDispatch(
+        const updatedCampaign = await repo.finalizeCampaignDispatch(
           req.user!.organizationId,
           campaign.id,
           activeAdapter.provider,

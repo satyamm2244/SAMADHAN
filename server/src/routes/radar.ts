@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { createMonitoredAreaSchema } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
-import type { SamadhanStore } from '../db/store.js';
+import type { SamadhanRepository } from '../db/repository.js';
 import { GooglePlacesAdapter } from '../integrations/discovery/googlePlacesAdapter.js';
 import { LicensedDirectoryAdapter } from '../integrations/discovery/licensedDirectoryAdapter.js';
 import { PublicOpeningAdapter } from '../integrations/discovery/publicOpeningAdapter.js';
@@ -10,7 +10,7 @@ import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { validateBody } from '../middleware/validate.js';
 
-export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
+export function createRadarRouter(repo: SamadhanRepository, config: AppConfig) {
   const router = Router();
 
   const adapters = [
@@ -19,24 +19,36 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
     new PublicOpeningAdapter(),
   ];
 
-  router.get('/areas', (req: AuthenticatedRequest, res) => {
-    res.json({
-      areas: store.listMonitoredAreas(req.user!.organizationId),
-      adapterStatuses: adapters.map((a) => ({
-        key: a.key,
-        name: a.name,
-        configured: a.isConfigured(),
-      })),
-    });
+  router.get('/areas', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      res.json({
+        areas: await repo.listMonitoredAreas(req.user!.organizationId),
+        adapterStatuses: adapters.map((a) => ({
+          key: a.key,
+          name: a.name,
+          configured: a.isConfigured(),
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.post(
     '/areas',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
     validateBody(createMonitoredAreaSchema),
-    (req: AuthenticatedRequest, res) => {
-      const area = store.createMonitoredArea(req.user!.organizationId, req.body, req.user!);
-      res.status(201).json({ area });
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const area = await repo.createMonitoredArea(
+          req.user!.organizationId,
+          req.body,
+          req.user!,
+        );
+        res.status(201).json({ area });
+      } catch (err) {
+        next(err);
+      }
     },
   );
 
@@ -44,17 +56,21 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
     '/areas/:id',
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
     validateBody(z.object({ isActive: z.boolean() })),
-    (req: AuthenticatedRequest, res) => {
-      const updated = store.toggleMonitoredArea(
-        req.user!.organizationId,
-        String(req.params.id),
-        req.body.isActive,
-      );
-      if (!updated) {
-        res.status(404).json({ error: 'Monitored area not found.' });
-        return;
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const updated = await repo.toggleMonitoredArea(
+          req.user!.organizationId,
+          String(req.params.id),
+          req.body.isActive,
+        );
+        if (!updated) {
+          res.status(404).json({ error: 'Monitored area not found.' });
+          return;
+        }
+        res.json({ area: updated });
+      } catch (err) {
+        next(err);
       }
-      res.json({ area: updated });
     },
   );
 
@@ -64,7 +80,7 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
     async (req: AuthenticatedRequest, res, next) => {
       try {
         const user = req.user!;
-        const areas = store.listMonitoredAreas(user.organizationId);
+        const areas = await repo.listMonitoredAreas(user.organizationId);
         const area = areas.find((a) => a.id === req.params.id);
         if (!area) {
           res.status(404).json({ error: 'Monitored area not found.' });
@@ -97,7 +113,7 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
           });
 
           for (const candidate of result.candidates) {
-            const saved = store.createBusiness(
+            const saved = await repo.createBusiness(
               user.organizationId,
               {
                 name: candidate.name,
@@ -117,9 +133,11 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
                 email: candidate.email,
                 website: candidate.website,
                 discoveryState: candidate.discoveryState,
+                sourceKey: adapter.key,
                 sourceId: candidate.sourceId,
                 sourceName: candidate.sourceName,
                 sourceReferenceUrl: candidate.sourceReferenceUrl,
+                externalPlaceId: candidate.externalPlaceId,
                 isSampleData: false,
               },
               user,
@@ -141,7 +159,7 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
           }
         }
 
-        const updatedArea = store.recordRadarExecution(
+        const updatedArea = await repo.recordRadarExecution(
           user.organizationId,
           area.id,
           discoveryEventsRecorded,
@@ -160,8 +178,12 @@ export function createRadarRouter(store: SamadhanStore, config: AppConfig) {
     },
   );
 
-  router.get('/events', (req: AuthenticatedRequest, res) => {
-    res.json({ events: store.listDiscoveryEvents(req.user!.organizationId) });
+  router.get('/events', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      res.json({ events: await repo.listDiscoveryEvents(req.user!.organizationId) });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;
