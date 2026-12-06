@@ -106,6 +106,31 @@ export function createRadarRouter(repo: SamadhanRepository, config: AppConfig) {
 
         for (const adapter of adapters) {
           const result = await adapter.discover(query);
+
+          if (adapter.key === 'google_places') {
+            let placeIdsRetained = 0;
+            for (const candidate of result.candidates) {
+              if (candidate.externalPlaceId) {
+                await repo.upsertGooglePlaceReference(user.organizationId, {
+                  placeId: candidate.externalPlaceId,
+                  latitude: candidate.latitude,
+                  longitude: candidate.longitude,
+                });
+                placeIdsRetained += 1;
+              }
+            }
+            adapterReports.push({
+              adapterKey: result.adapterKey,
+              adapterName: result.adapterName,
+              configured: result.configured,
+              statusMessage: result.configured
+                ? `Detected ${result.candidates.length} live candidate(s) and retained ${placeIdsRetained} Place ID reference(s) (<=30d coordinates only; restricted Google content not stored in CRM). Configure a Licensed Commercial Directory for persistent automated radar indexing.`
+                : result.statusMessage,
+              candidateCount: result.candidates.length,
+            });
+            continue;
+          }
+
           adapterReports.push({
             adapterKey: result.adapterKey,
             adapterName: result.adapterName,

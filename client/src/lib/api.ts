@@ -159,6 +159,9 @@ export const api = {
       configured: boolean;
       statusMessage: string;
       attribution: string;
+      persistedToCrm?: boolean;
+      retentionPolicy?: string;
+      placeIdsRetained?: number;
       candidates: Array<{
         name: string;
         category: string;
@@ -174,6 +177,9 @@ export const api = {
         website?: string | null;
         sourceReferenceUrl?: string | null;
         externalPlaceId?: string | null;
+        alreadyInCrm?: boolean;
+        existingBusinessId?: string | null;
+        duplicateReason?: string | null;
       }>;
       savedBusinesses: Business[];
       savedCount: number;
@@ -183,6 +189,30 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getGooglePlaceDetails: (placeId: string) =>
+    request<{
+      configured: boolean;
+      attribution?: string;
+      persistedToCrm?: boolean;
+      statusMessage: string;
+      candidate: {
+        name: string;
+        category: string;
+        address: string;
+        city: string;
+        state: string;
+        country: string;
+        latitude: number | null;
+        longitude: number | null;
+        coordinatesVerified: boolean;
+        phone?: string | null;
+        email?: string | null;
+        website?: string | null;
+        sourceReferenceUrl?: string | null;
+        externalPlaceId?: string | null;
+      } | null;
+    }>(`/businesses/discover/google-places/${encodeURIComponent(placeId)}`),
 
   exportBusinessesCsvUrl: (params?: Record<string, string | number | boolean | undefined>) => {
     const qs = new URLSearchParams();

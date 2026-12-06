@@ -13,7 +13,7 @@ SUPABASE_SERVICE_ROLE_KEY=your-service-role-key
 VITE_SUPABASE_URL=https://your-project-ref.supabase.co
 VITE_SUPABASE_ANON_KEY=your-anon-key
 ```
-Apply migrations in `supabase/migrations/` in numerical order (`0001`, `0002`, `0003`).
+Apply migrations in `supabase/migrations/` in numerical order (`0001`, `0002`, `0003`, `0004`, `0005`).
 
 ## 2. OpenAI (AI Email Copy Generation)
 Set on the backend only:
@@ -24,10 +24,17 @@ OPENAI_MODEL=gpt-4o-mini
 When omitted, `/api/campaigns/ai-generate` falls back to a deterministic editable template and clearly reports `aiProviderConfigured: false`.
 
 ## 3. Business Discovery Sources
-### Google Places API (New Text Search)
+### Google Places API (New — Display-Only Live Discovery)
 ```env
 GOOGLE_PLACES_API_KEY=AIza...
 ```
+**Google Maps Platform Policy & Retention Rules:**
+- Restricted Google Places content (business names, addresses, phone numbers, websites) is returned **ephemerally for live display** with `Powered by Google` attribution and is **never** permanently copied into the Supabase CRM `businesses` table or exported in CSV downloads.
+- Only Google **Place IDs** (`external_place_id` / `google_place_references.place_id`) may be retained indefinitely.
+- Coordinates returned from Google Places may be temporarily cached for **up to 30 consecutive calendar days** (`google_place_references.coordinates_expires_at`) and are automatically purged on expiry.
+- Google Places markers must only render on Google Maps JS (never on non-Google OpenStreetMap/Leaflet fallbacks).
+- **Long-Term Persistent Discovery Requirement:** Automated bulk/CRM business directory indexing and CSV export of third-party directory data require configuring a **Licensed Commercial Directory** (`LICENSED_DIRECTORY_BASE_URL` + `LICENSED_DIRECTORY_API_KEY`) or entering independently verified records (`manual_entry`, `public_website`, `public_announcement`).
+
 ### Licensed Commercial Directory Partner
 ```env
 LICENSED_DIRECTORY_BASE_URL=https://api.partner-directory.example

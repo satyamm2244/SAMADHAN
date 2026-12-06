@@ -38,6 +38,23 @@ interface GooglePlacesErrorBody {
 const REQUEST_TIMEOUT_MS = 10_000;
 const PLACE_ID_REGEX = /^[A-Za-z0-9_-]{8,180}$/;
 
+/** Maximum coordinate caching duration permitted under Google Maps Platform Service Specific Terms. */
+export const GOOGLE_COORDINATE_CACHE_MAX_DAYS = 30;
+export const GOOGLE_COORDINATE_CACHE_MAX_MS = GOOGLE_COORDINATE_CACHE_MAX_DAYS * 24 * 60 * 60 * 1000;
+
+export function normalizeSourceToken(value: string | null | undefined): string {
+  return (value || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+export function isGooglePlacesRecord(record: {
+  sourceId?: string | null;
+  sourceName?: string | null;
+}): boolean {
+  if (record.sourceId === 'src_google_places') return true;
+  if (normalizeSourceToken(record.sourceName).includes('googleplaces')) return true;
+  return false;
+}
+
 const PLACE_FIELD_MASK = [
   'places.id',
   'places.displayName',
@@ -562,6 +579,7 @@ export class GooglePlacesAdapter implements DiscoverySourceAdapter {
         configured: true,
         candidate: null,
         statusMessage: errMessage,
+        attribution: 'Powered by Google',
       };
     }
 

@@ -10,6 +10,7 @@ import type {
   DiscoveryEvent,
   EmailCampaign,
   EmailRecipientRecord,
+  GooglePlaceReference,
   Lead,
   MonitoredArea,
   Organization,
@@ -36,6 +37,7 @@ import type {
   SaveLeadInput,
   UpdateLeadInput,
   UpdateVisitInput,
+  UpsertGooglePlaceReferenceInput,
 } from './repository.js';
 import { verifyPassword } from './seedData.js';
 import { SamadhanStore, sanitizeUser, type StoreOptions } from './store.js';
@@ -134,6 +136,27 @@ export class LocalJsonRepository implements SamadhanRepository {
     actor: UserProfile,
   ): Promise<{ business: Business; duplicatePrevented: boolean; duplicateReason?: string }> {
     return this.store.createBusiness(organizationId, input, actor);
+  }
+
+  async upsertGooglePlaceReference(
+    organizationId: string,
+    input: UpsertGooglePlaceReferenceInput,
+  ): Promise<{ reference: GooglePlaceReference; alreadyExisted: boolean }> {
+    return this.store.upsertGooglePlaceReference(organizationId, input);
+  }
+
+  async listGooglePlaceReferences(
+    organizationId: string,
+    options?: { now?: Date },
+  ): Promise<GooglePlaceReference[]> {
+    return this.store.listGooglePlaceReferences(organizationId, options);
+  }
+
+  async purgeExpiredGooglePlaceCoordinates(
+    organizationId?: string,
+    now?: Date,
+  ): Promise<number> {
+    return this.store.purgeExpiredGooglePlaceCoordinates(organizationId, now);
   }
 
   async listMonitoredAreas(organizationId: string): Promise<MonitoredArea[]> {

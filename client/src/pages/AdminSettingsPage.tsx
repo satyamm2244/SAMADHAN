@@ -117,7 +117,7 @@ export function AdminSettingsPage() {
                 name: 'Google Places Discovery',
                 configured: integrationStatus.discovery.googlePlacesConfigured,
                 detail: integrationStatus.discovery.googlePlacesConfigured
-                  ? 'Live Google Places Text Search active'
+                  ? 'Live Google Places display-only search active (Place IDs + <=30d coordinates)'
                   : 'Set GOOGLE_PLACES_API_KEY on backend',
               },
               {

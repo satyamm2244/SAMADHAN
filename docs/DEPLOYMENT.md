@@ -26,6 +26,8 @@ Apply all migrations in `supabase/migrations/` in exact numerical order via the 
 2. `0002_rls_policies.sql` — Organization-isolated Row Level Security policies.
 3. `0003_seed_categories.sql` — Standard roles, business categories, and discovery sources.
 4. `0004_organizations_unique_lower_name.sql` — Additive case-insensitive unique index on `lower(trim(organizations.name))`.
+5. `0005_google_places_compliance.sql` — `google_place_references` table storing permitted Place IDs and <=30-day expiring coordinates with RLS policies.
+6. `0006_businesses_google_places_guard.sql` — Database trigger preventing direct `google_places` inserts or updates on `public.businesses`.
 
 ---
 
@@ -60,8 +62,8 @@ Apply all migrations in `supabase/migrations/` in exact numerical order via the 
   - `SUPABASE_SERVICE_ROLE_KEY=<supabase-service-role-key>` *(backend only)*
   - `REDIS_URL=rediss://...` *(or `ALLOW_IN_MEMORY_RATE_LIMIT=true` for single-instance staging only)*
 - **Optional External Provider Variables (Backend Only):**
-  - `GOOGLE_PLACES_API_KEY` — Enables live Google Places Text Search in AI Business Radar.
-  - `LICENSED_DIRECTORY_BASE_URL` & `LICENSED_DIRECTORY_API_KEY` — Partner commercial directory feed.
+  - `GOOGLE_PLACES_API_KEY` — Enables live Google Places display-only discovery (Text Search, Nearby Search, Place Details). Restricted Places data is never copied into CRM tables.
+  - `LICENSED_DIRECTORY_BASE_URL` & `LICENSED_DIRECTORY_API_KEY` — Partner commercial directory feed (required if persistent automated directory indexing in AI Business Radar is desired).
   - `OPENAI_API_KEY` & `OPENAI_MODEL` — AI-assisted email copy generation.
   - `EMAIL_PROVIDER=none` *(keep `none` in staging unless authorized outbound test domain is configured)*, `EMAIL_FROM_ADDRESS`, `RESEND_API_KEY`.
 
@@ -81,3 +83,15 @@ Apply all migrations in `supabase/migrations/` in exact numerical order via the 
   - Optional: `VITE_GOOGLE_MAPS_API_KEY` or `VITE_MAPBOX_ACCESS_TOKEN`
 
 > **Secret Exposure Checklist:** Never place `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, `REDIS_URL`, `OPENAI_API_KEY`, `GOOGLE_PLACES_API_KEY`, or `RESEND_API_KEY` in `VITE_*` variables or client code.
+
+---
+
+## 6. Google Cloud API Key & Billing Security Checklist
+- **Browser Key (`VITE_GOOGLE_MAPS_API_KEY`):**
+  - Application restriction: **HTTP referrers (websites)** — restrict strictly to production domain(s) (e.g., `https://app.yourdomain.com/*`) and remove `localhost` before production launch.
+  - API restriction: **Maps JavaScript API** only (never enable Places API (New) on the browser key).
+- **Backend Key (`GOOGLE_PLACES_API_KEY`):**
+  - Application restriction: **IP addresses** — restrict strictly to backend server egress IP(s).
+  - API restriction: **Places API (New)** only.
+- **Quotas & Billing Alerts:**
+  - Set daily per-API request quotas (`Places API (New)` and `Maps JavaScript API`) and configure Google Cloud Billing budget alerts (50%, 80%, 100%) to prevent unexpected charges.

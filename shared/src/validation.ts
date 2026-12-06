@@ -53,6 +53,13 @@ export const loginSchema = z.object({
   password: z.string().min(1, 'Password is required'),
 });
 
+export const independentBusinessSourceKeySchema = z.enum([
+  'manual_entry',
+  'public_website',
+  'public_announcement',
+  'licensed_directory',
+]);
+
 export const createBusinessSchema = z.object({
   name: z.string().trim().min(2).max(160),
   category: z.string().trim().min(2).max(100),
@@ -71,6 +78,15 @@ export const createBusinessSchema = z.object({
   email: z.string().trim().email().optional().nullable().or(z.literal('')),
   website: z.string().trim().url().optional().nullable().or(z.literal('')),
   discoveryState: discoveryStateSchema.optional().default('newly_listed_online'),
+  sourceKey: independentBusinessSourceKeySchema.optional().default('manual_entry'),
+  sourceReferenceUrl: z.string().trim().url().optional().nullable().or(z.literal('')),
+  externalPlaceId: z
+    .string()
+    .trim()
+    .regex(/^[A-Za-z0-9_-]{8,180}$/, 'Invalid Place ID format')
+    .optional()
+    .nullable()
+    .or(z.literal('')),
   notes: z.string().trim().max(1000).optional().nullable(),
 });
 

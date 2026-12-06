@@ -3,7 +3,11 @@ import { z } from 'zod';
 import { createBusinessSchema } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
 import type { SamadhanRepository } from '../db/repository.js';
-import { GooglePlacesAdapter } from '../integrations/discovery/googlePlacesAdapter.js';
+import { detectDuplicateBusiness } from '../integrations/discovery/duplicateDetector.js';
+import {
+  GooglePlacesAdapter,
+  isGooglePlacesRecord,
+} from '../integrations/discovery/googlePlacesAdapter.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { validateBody } from '../middleware/validate.js';
@@ -21,7 +25,7 @@ const googlePlacesDiscoverSchema = z.object({
   radiusKm: z.number().min(0.5).max(50).default(5),
   pageToken: z.string().trim().max(1024).optional().nullable(),
   maxResultsPerCategory: z.number().int().min(1).max(20).default(10),
-  saveToRegistry: z.boolean().default(true),
+  saveToRegistry: z.boolean().default(false),
 });
 
 function parseCsvParam(val: unknown): string[] | undefined {
@@ -97,57 +101,65 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
           return;
         }
 
-        let savedCount = 0;
-        let duplicatesPrevented = 0;
-        const savedBusinesses = [];
+        const orgId = req.user!.organizationId;
+        const existingBusinesses = await repo.searchBusinesses(orgId, {});
 
-        if (body.saveToRegistry) {
-          for (const candidate of result.candidates) {
-            const saved = await repo.createBusiness(
-              req.user!.organizationId,
-              {
-                name: candidate.name,
-                category: candidate.category,
-                isCustomCategory: candidate.isCustomCategory,
-                address: candidate.address,
-                locality: candidate.locality,
-                district: candidate.district,
-                city: candidate.city || body.city || 'Unknown',
-                state: candidate.state || body.state || 'Unknown',
-                country: candidate.country || body.country || 'Unknown',
-                postalCode: candidate.postalCode,
-                latitude: candidate.latitude,
-                longitude: candidate.longitude,
-                coordinatesVerified: candidate.coordinatesVerified,
-                phone: candidate.phone,
-                email: candidate.email,
-                website: candidate.website,
-                discoveryState: candidate.discoveryState,
-                sourceKey: 'google_places',
-                sourceId: candidate.sourceId,
-                sourceName: candidate.sourceName,
-                sourceReferenceUrl: candidate.sourceReferenceUrl,
-                externalPlaceId: candidate.externalPlaceId,
-                isSampleData: false,
-              },
-              req.user!,
-            );
-            if (saved.duplicatePrevented) {
-              duplicatesPrevented += 1;
-            } else {
-              savedCount += 1;
-            }
-            savedBusinesses.push(saved.business);
+        let duplicatesPrevented = 0;
+        let placeIdsRetained = 0;
+        const enrichedCandidates = [];
+
+        for (const candidate of result.candidates) {
+          let alreadyTrackedPlace = false;
+          if (candidate.externalPlaceId) {
+            const refRes = await repo.upsertGooglePlaceReference(orgId, {
+              placeId: candidate.externalPlaceId,
+              latitude: candidate.latitude,
+              longitude: candidate.longitude,
+            });
+            placeIdsRetained += 1;
+            alreadyTrackedPlace = refRes.alreadyExisted;
           }
+
+          const crmDup = detectDuplicateBusiness(
+            {
+              organizationId: orgId,
+              name: candidate.name,
+              address: candidate.address,
+              city: candidate.city || body.city || '',
+              latitude: candidate.latitude,
+              longitude: candidate.longitude,
+              externalPlaceId: candidate.externalPlaceId,
+            },
+            existingBusinesses,
+          );
+
+          const isDuplicate = Boolean(crmDup.isDuplicate || alreadyTrackedPlace);
+          if (isDuplicate) {
+            duplicatesPrevented += 1;
+          }
+
+          enrichedCandidates.push({
+            ...candidate,
+            alreadyInCrm: crmDup.isDuplicate,
+            existingBusinessId: crmDup.existingBusiness?.id ?? null,
+            duplicateReason:
+              crmDup.reason || (alreadyTrackedPlace ? 'Place ID previously referenced' : null),
+          });
         }
 
+        // Policy compliance: restricted Google Places content (name, address, phone, website)
+        // is returned ephemerally for live display and never permanently copied into the CRM database.
         res.json({
           configured: true,
           statusMessage: result.statusMessage,
           attribution: result.attribution || 'Powered by Google',
-          candidates: result.candidates,
-          savedBusinesses,
-          savedCount,
+          persistedToCrm: false,
+          retentionPolicy:
+            'Display-only preview. Only permitted Google Place IDs and <=30-day coordinates are retained; restricted Google Places details are never permanently saved to CRM.',
+          candidates: enrichedCandidates,
+          savedBusinesses: [],
+          savedCount: 0,
+          placeIdsRetained,
           duplicatesPrevented,
           nextPageToken: result.nextPageToken || null,
         });
@@ -157,7 +169,20 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
     },
   );
 
-  router.get('/discover/google-places/:placeId', async (req, res, next) => {
+  router.get('/discover/google-places/references', async (req: AuthenticatedRequest, res, next) => {
+    try {
+      const references = await repo.listGooglePlaceReferences(req.user!.organizationId);
+      res.json({
+        references,
+        retentionPolicy:
+          'Place IDs may be retained indefinitely; cached coordinates automatically expire within 30 calendar days.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/discover/google-places/:placeId', async (req: AuthenticatedRequest, res, next) => {
     try {
       const detail = await googlePlaces.getPlaceDetails(String(req.params.placeId));
       if (!detail.configured) {
@@ -172,7 +197,17 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
         res.status(404).json({ error: detail.statusMessage });
         return;
       }
-      res.json(detail);
+      if (detail.candidate.externalPlaceId) {
+        await repo.upsertGooglePlaceReference(req.user!.organizationId, {
+          placeId: detail.candidate.externalPlaceId,
+          latitude: detail.candidate.latitude,
+          longitude: detail.candidate.longitude,
+        });
+      }
+      res.json({
+        ...detail,
+        persistedToCrm: false,
+      });
     } catch (err) {
       next(err);
     }
@@ -183,7 +218,7 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
     requireRole('super_admin', 'organization_admin', 'sales_manager'),
     async (req: AuthenticatedRequest, res, next) => {
       try {
-        const items = await repo.searchBusinesses(req.user!.organizationId, {
+        const allItems = await repo.searchBusinesses(req.user!.organizationId, {
           query: typeof req.query.q === 'string' ? req.query.q : undefined,
           countries: parseCsvParam(req.query.countries),
           states: parseCsvParam(req.query.states),
@@ -196,6 +231,15 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
           hasEmail: req.query.hasEmail === 'true',
           notContacted: req.query.notContacted === 'true',
         });
+
+        // Policy compliance: never export restricted Google Places content in CSV downloads
+        const sources = await repo.listSources();
+        const googlePlacesSourceIds = new Set(
+          sources.filter((s) => s.key === 'google_places').map((s) => s.id),
+        );
+        const items = allItems.filter(
+          (b) => !isGooglePlacesRecord(b) && !googlePlacesSourceIds.has(b.sourceId),
+        );
 
         const escapeCsv = (val: string | number | boolean | null | undefined) => {
           let str = val == null ? '' : String(val);
@@ -314,7 +358,22 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
     validateBody(createBusinessSchema),
     async (req: AuthenticatedRequest, res, next) => {
       try {
-        const result = await repo.createBusiness(req.user!.organizationId, req.body, req.user!);
+        const result = await repo.createBusiness(
+          req.user!.organizationId,
+          {
+            ...req.body,
+            sourceKey: req.body.sourceKey || 'manual_entry',
+            sourceReferenceUrl: req.body.sourceReferenceUrl || null,
+            externalPlaceId: req.body.externalPlaceId || null,
+          },
+          req.user!,
+        );
+        if (req.body.externalPlaceId) {
+          await repo.upsertGooglePlaceReference(req.user!.organizationId, {
+            placeId: String(req.body.externalPlaceId),
+            linkedBusinessId: result.business.id,
+          });
+        }
         if (result.duplicatePrevented) {
           res.status(200).json({
             business: result.business,

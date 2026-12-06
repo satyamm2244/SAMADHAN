@@ -127,14 +127,28 @@ describe.skipIf(!runLiveGoogle)('Live Google Places API (New) Integration', () =
           locality: 'Indiranagar',
           categories: ['Restaurants & Cafes'],
           maxResultsPerCategory: 3,
-          saveToRegistry: true,
+          saveToRegistry: false,
         },
       });
       expect(discover1.status).toBe(200);
-      expect(discover1.body.savedCount).toBeGreaterThan(0);
+      expect(discover1.body.persistedToCrm).toBe(false);
+      expect(discover1.body.savedCount).toBe(0);
+      expect(discover1.body.placeIdsRetained).toBeGreaterThan(0);
       expect(discover1.body.attribution).toBe('Powered by Google');
 
-      // Re-running the same search prevents duplicates for overlapping Google Place IDs
+      // Verify restricted Google Places data was NOT copied into CRM businesses
+      const crmCheck = await invokeApp(app, 'GET', '/api/businesses', { headers: auth });
+      expect(crmCheck.status).toBe(200);
+      expect(crmCheck.body.items).toHaveLength(0);
+
+      // Verify permitted Place IDs ARE retained in google_place_references
+      const refsCheck = await invokeApp(app, 'GET', '/api/businesses/discover/google-places/references', {
+        headers: auth,
+      });
+      expect(refsCheck.status).toBe(200);
+      expect(refsCheck.body.references.length).toBeGreaterThan(0);
+
+      // Re-running the same search detects overlapping Google Place IDs as previously referenced
       const discover2 = await invokeApp(app, 'POST', '/api/businesses/discover/google-places', {
         headers: auth,
         body: {
@@ -145,26 +159,39 @@ describe.skipIf(!runLiveGoogle)('Live Google Places API (New) Integration', () =
           locality: 'Indiranagar',
           categories: ['Restaurants & Cafes'],
           maxResultsPerCategory: 3,
-          saveToRegistry: true,
+          saveToRegistry: false,
         },
       });
       expect(discover2.status).toBe(200);
       expect(discover2.body.duplicatesPrevented).toBeGreaterThan(0);
 
-      // Re-submitting an identical saved place directly must always be rejected as a duplicate
-      const firstSaved = discover1.body.savedBusinesses[0];
+      // Creating an independently verified CRM record linked to a Place ID deduplicates on Place ID
+      const independentCreate = await invokeApp(app, 'POST', '/api/businesses', {
+        headers: auth,
+        body: {
+          name: 'Independently Verified Test Store',
+          category: 'Restaurants & Cafes',
+          address: '100 Feet Road, Indiranagar',
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          country: 'India',
+          sourceKey: 'manual_entry',
+          externalPlaceId: first.externalPlaceId,
+        },
+      });
+      expect(independentCreate.status).toBe(201);
+
       const directDup = await invokeApp(app, 'POST', '/api/businesses', {
         headers: auth,
         body: {
-          name: firstSaved.name,
-          category: firstSaved.category,
-          address: firstSaved.address,
-          city: firstSaved.city,
-          state: firstSaved.state,
-          country: firstSaved.country,
-          latitude: firstSaved.latitude,
-          longitude: firstSaved.longitude,
-          coordinatesVerified: firstSaved.coordinatesVerified,
+          name: 'Independently Verified Test Store',
+          category: 'Restaurants & Cafes',
+          address: '100 Feet Road, Indiranagar',
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          country: 'India',
+          sourceKey: 'manual_entry',
+          externalPlaceId: first.externalPlaceId,
         },
       });
       expect(directDup.status).toBe(200);

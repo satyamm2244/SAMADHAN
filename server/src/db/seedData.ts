@@ -8,6 +8,7 @@ import type {
   DiscoveryEvent,
   EmailCampaign,
   EmailRecipientRecord,
+  GooglePlaceReference,
   Lead,
   MonitoredArea,
   Organization,
@@ -40,6 +41,7 @@ export interface DatabaseState {
   notifications: AppNotification[];
   activityLogs: ActivityLog[];
   unsubscribes: UnsubscribeRecord[];
+  googlePlaceReferences: GooglePlaceReference[];
 }
 
 export function hashPassword(password: string, salt?: string): { hash: string; salt: string } {
@@ -1166,6 +1168,7 @@ export function createInitialSeedState(): DatabaseState {
   ];
 
   const unsubscribes: UnsubscribeRecord[] = [];
+  const googlePlaceReferences: GooglePlaceReference[] = [];
 
   return {
     organizations,
@@ -1183,5 +1186,6 @@ export function createInitialSeedState(): DatabaseState {
     notifications,
     activityLogs,
     unsubscribes,
+    googlePlaceReferences,
   };
 }

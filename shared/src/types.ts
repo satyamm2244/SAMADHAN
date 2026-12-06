@@ -121,6 +121,7 @@ export interface Business {
   sourceId: string;
   sourceName: string;
   sourceReferenceUrl?: string | null;
+  externalPlaceId?: string | null;
   discoveryDate: string;
   lastVerificationDate: string;
   discoveryState: DiscoveryState;
@@ -128,6 +129,19 @@ export interface Business {
   isNewBusiness: boolean;
   isSampleData: boolean;
   notes?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GooglePlaceReference {
+  id: string;
+  organizationId: string;
+  placeId: string;
+  cachedLatitude: number | null;
+  cachedLongitude: number | null;
+  coordinatesCachedAt: string | null;
+  coordinatesExpiresAt: string | null;
+  linkedBusinessId?: string | null;
   createdAt: string;
   updatedAt: string;
 }

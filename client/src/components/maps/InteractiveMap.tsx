@@ -20,6 +20,7 @@ export interface MapMarkerItem {
   coordinatesVerified: boolean;
   badgeText?: string;
   isSelected?: boolean;
+  sourceType?: 'google_places' | 'crm';
 }
 
 interface InteractiveMapProps {
@@ -286,8 +287,10 @@ export function InteractiveMap({
 
     group.clearLayers();
 
+    // Policy compliance: never render Google Places content on a non-Google map
     const validMarkers = markers.filter(
       (m) =>
+        m.sourceType !== 'google_places' &&
         m.coordinatesVerified &&
         typeof m.latitude === 'number' &&
         typeof m.longitude === 'number',
@@ -366,7 +369,12 @@ export function InteractiveMap({
     }
   }, [providerMode, markers, selectedId, onSelectMarker, userGps, drawPolyline]);
 
+  const googleOmittedOnFallback =
+    providerMode === 'leaflet'
+      ? markers.filter((m) => m.sourceType === 'google_places' && m.coordinatesVerified).length
+      : 0;
   const unverifiedCount = markers.filter((m) => !m.coordinatesVerified).length;
+  const pinnedCount = Math.max(0, markers.length - unverifiedCount - googleOmittedOnFallback);
 
   return (
     <div className="relative overflow-hidden rounded-[2rem] border border-[#01472e]/15 bg-[#e9edc9] editorial-shadow">
@@ -376,9 +384,14 @@ export function InteractiveMap({
           {googleLoadError}
         </div>
       )}
+      {googleOmittedOnFallback > 0 && (
+        <div className="border-t border-[#7c2d12]/25 bg-[#fefae0] px-4 py-1.5 text-[11px] text-[#7c2d12]">
+          {googleOmittedOnFallback} Google Places marker(s) omitted: Google Places results cannot be plotted on a non-Google map.
+        </div>
+      )}
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#01472e]/10 bg-[#fefae0]/95 px-4 py-2 text-[11px] text-[#01472e]/80">
         <span>
-          Pinned {markers.length - unverifiedCount} verified location(s)
+          Pinned {pinnedCount} verified location(s)
           {unverifiedCount > 0 ? ` · ${unverifiedCount} omitted (unverified coordinates)` : ''}
         </span>
         <span className="font-semibold uppercase tracking-[0.1em]">

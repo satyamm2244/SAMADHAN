@@ -11,6 +11,7 @@ import type {
   DiscoveryState,
   EmailCampaign,
   EmailRecipientRecord,
+  GooglePlaceReference,
   Lead,
   LeadStatus,
   MonitoredArea,
@@ -74,6 +75,15 @@ export interface CreateBusinessInput {
   externalPlaceId?: string | null;
   notes?: string | null;
   isSampleData?: boolean;
+}
+
+export interface UpsertGooglePlaceReferenceInput {
+  placeId: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  ttlDays?: number;
+  linkedBusinessId?: string | null;
+  now?: Date;
 }
 
 export interface CreateMonitoredAreaInput {
@@ -223,6 +233,17 @@ export interface SamadhanRepository {
     input: CreateBusinessInput,
     actor: UserProfile,
   ): Promise<{ business: Business; duplicatePrevented: boolean; duplicateReason?: string }>;
+
+  // Permitted Google Place ID retention & <=30-day coordinate cache
+  upsertGooglePlaceReference(
+    organizationId: string,
+    input: UpsertGooglePlaceReferenceInput,
+  ): Promise<{ reference: GooglePlaceReference; alreadyExisted: boolean }>;
+  listGooglePlaceReferences(
+    organizationId: string,
+    options?: { now?: Date },
+  ): Promise<GooglePlaceReference[]>;
+  purgeExpiredGooglePlaceCoordinates(organizationId?: string, now?: Date): Promise<number>;
 
   // AI Business Radar
   listMonitoredAreas(organizationId: string): Promise<MonitoredArea[]>;

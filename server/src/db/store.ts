@@ -13,6 +13,7 @@ import type {
   DiscoveryState,
   EmailCampaign,
   EmailRecipientRecord,
+  GooglePlaceReference,
   Lead,
   LeadStatus,
   MonitoredArea,
@@ -37,6 +38,12 @@ import {
   haversineDistanceKm,
   normalizeBusinessText,
 } from '../integrations/discovery/duplicateDetector.js';
+import {
+  GOOGLE_COORDINATE_CACHE_MAX_DAYS,
+  GOOGLE_COORDINATE_CACHE_MAX_MS,
+  isGooglePlacesRecord,
+} from '../integrations/discovery/googlePlacesAdapter.js';
+import type { CreateBusinessInput, UpsertGooglePlaceReferenceInput } from './repository.js';
 
 export interface StoreOptions {
   persistPath?: string | null;
@@ -72,6 +79,9 @@ export class SamadhanStore {
       try {
         const raw = fs.readFileSync(this.persistPath, 'utf8');
         this.state = JSON.parse(raw) as DatabaseState;
+        if (!Array.isArray(this.state.googlePlaceReferences)) {
+          this.state.googlePlaceReferences = [];
+        }
       } catch {
         this.state = createInitialSeedState();
         this.persist();
@@ -416,34 +426,27 @@ export class SamadhanStore {
     };
   }
 
+  private isGooglePlacesBusiness(biz: { sourceId?: string | null; sourceName?: string | null }): boolean {
+    if (isGooglePlacesRecord(biz)) return true;
+    if (biz.sourceId) {
+      const src = this.state.sources.find((s) => s.id === biz.sourceId);
+      if (src?.key === 'google_places') return true;
+    }
+    return false;
+  }
+
   createBusiness(
     organizationId: string,
-    input: {
-      name: string;
-      category: string;
-      isCustomCategory?: boolean;
-      address: string;
-      locality?: string;
-      district?: string;
-      city: string;
-      state: string;
-      country: string;
-      postalCode?: string | null;
-      latitude?: number | null;
-      longitude?: number | null;
-      coordinatesVerified?: boolean;
-      phone?: string | null;
-      email?: string | null;
-      website?: string | null;
-      discoveryState?: DiscoveryState;
-      sourceId?: string;
-      sourceName?: string;
-      sourceReferenceUrl?: string | null;
-      notes?: string | null;
-      isSampleData?: boolean;
-    },
+    input: CreateBusinessInput,
     actor: UserProfile,
   ): { business: Business; duplicatePrevented: boolean; duplicateReason?: string } {
+    if (
+      input.sourceKey === 'google_places' ||
+      this.isGooglePlacesBusiness({ sourceId: input.sourceId, sourceName: input.sourceName })
+    ) {
+      throw new Error('GOOGLE_PLACES_STORAGE_PROHIBITED');
+    }
+
     const dedupe = detectDuplicateBusiness(
       {
         organizationId,
@@ -452,6 +455,7 @@ export class SamadhanStore {
         city: input.city,
         latitude: input.latitude,
         longitude: input.longitude,
+        externalPlaceId: input.externalPlaceId,
       },
       this.state.businesses,
     );
@@ -467,6 +471,14 @@ export class SamadhanStore {
     if (input.isCustomCategory) {
       this.addCustomCategory(organizationId, input.category);
     }
+
+    const sourceMetaMap: Record<string, { id: string; name: string }> = {
+      manual_entry: { id: 'src_manual', name: 'Field Agent Verification' },
+      public_website: { id: 'src_public_web', name: 'Public Business Website' },
+      public_announcement: { id: 'src_public_ann', name: 'Public Opening Announcement' },
+      licensed_directory: { id: 'src_licensed_dir', name: 'Licensed Commercial Directory' },
+    };
+    const resolvedMeta = sourceMetaMap[input.sourceKey || 'manual_entry'] || sourceMetaMap.manual_entry;
 
     const now = this.nowIso();
     const hasCoords = input.latitude != null && input.longitude != null;
@@ -490,9 +502,10 @@ export class SamadhanStore {
       phone: input.phone?.trim() || null,
       email: input.email?.trim() || null,
       website: input.website?.trim() || null,
-      sourceId: input.sourceId || 'src_manual',
-      sourceName: input.sourceName || 'Field Agent Verification',
+      sourceId: input.sourceId || resolvedMeta.id,
+      sourceName: input.sourceName || resolvedMeta.name,
       sourceReferenceUrl: input.sourceReferenceUrl || null,
+      externalPlaceId: input.externalPlaceId?.trim() || null,
       discoveryDate: now,
       lastVerificationDate: now,
       discoveryState: input.discoveryState || 'newly_listed_online',
@@ -535,6 +548,99 @@ export class SamadhanStore {
 
     this.persist();
     return { business, duplicatePrevented: false };
+  }
+
+  upsertGooglePlaceReference(
+    organizationId: string,
+    input: UpsertGooglePlaceReferenceInput,
+  ): { reference: GooglePlaceReference; alreadyExisted: boolean } {
+    if (!Array.isArray(this.state.googlePlaceReferences)) {
+      this.state.googlePlaceReferences = [];
+    }
+    const nowDate = input.now ?? new Date();
+    const nowIso = nowDate.toISOString();
+    const placeId = input.placeId.trim();
+    const clampedDays = Math.min(
+      GOOGLE_COORDINATE_CACHE_MAX_DAYS,
+      Math.max(1, input.ttlDays ?? GOOGLE_COORDINATE_CACHE_MAX_DAYS),
+    );
+    const hasCoords =
+      typeof input.latitude === 'number' &&
+      Number.isFinite(input.latitude) &&
+      typeof input.longitude === 'number' &&
+      Number.isFinite(input.longitude);
+    const ttlMs = Math.min(GOOGLE_COORDINATE_CACHE_MAX_MS, clampedDays * 86_400_000);
+    const expiresIso = hasCoords ? new Date(nowDate.getTime() + ttlMs).toISOString() : null;
+
+    const existing = this.state.googlePlaceReferences.find(
+      (r) => r.organizationId === organizationId && r.placeId === placeId,
+    );
+    if (existing) {
+      if (hasCoords) {
+        existing.cachedLatitude = input.latitude!;
+        existing.cachedLongitude = input.longitude!;
+        existing.coordinatesCachedAt = nowIso;
+        existing.coordinatesExpiresAt = expiresIso;
+      }
+      if (input.linkedBusinessId !== undefined) {
+        existing.linkedBusinessId = input.linkedBusinessId;
+      }
+      existing.updatedAt = nowIso;
+      this.persist();
+      return { reference: { ...existing }, alreadyExisted: true };
+    }
+
+    const created: GooglePlaceReference = {
+      id: this.newId('gpr'),
+      organizationId,
+      placeId,
+      cachedLatitude: hasCoords ? input.latitude! : null,
+      cachedLongitude: hasCoords ? input.longitude! : null,
+      coordinatesCachedAt: hasCoords ? nowIso : null,
+      coordinatesExpiresAt: expiresIso,
+      linkedBusinessId: input.linkedBusinessId ?? null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.state.googlePlaceReferences.unshift(created);
+    this.persist();
+    return { reference: { ...created }, alreadyExisted: false };
+  }
+
+  purgeExpiredGooglePlaceCoordinates(organizationId?: string, now: Date = new Date()): number {
+    if (!Array.isArray(this.state.googlePlaceReferences)) {
+      this.state.googlePlaceReferences = [];
+      return 0;
+    }
+    const nowMs = now.getTime();
+    let purged = 0;
+    for (const ref of this.state.googlePlaceReferences) {
+      if (organizationId && ref.organizationId !== organizationId) continue;
+      if (
+        ref.coordinatesExpiresAt &&
+        new Date(ref.coordinatesExpiresAt).getTime() <= nowMs &&
+        (ref.cachedLatitude !== null || ref.cachedLongitude !== null)
+      ) {
+        ref.cachedLatitude = null;
+        ref.cachedLongitude = null;
+        ref.coordinatesCachedAt = null;
+        ref.coordinatesExpiresAt = null;
+        ref.updatedAt = now.toISOString();
+        purged += 1;
+      }
+    }
+    if (purged > 0) this.persist();
+    return purged;
+  }
+
+  listGooglePlaceReferences(
+    organizationId: string,
+    options?: { now?: Date },
+  ): GooglePlaceReference[] {
+    this.purgeExpiredGooglePlaceCoordinates(organizationId, options?.now ?? new Date());
+    return (this.state.googlePlaceReferences || [])
+      .filter((r) => r.organizationId === organizationId)
+      .map((r) => ({ ...r }));
   }
 
   // --- AI Business Radar ---
@@ -756,6 +862,9 @@ export class SamadhanStore {
     );
     if (!biz) {
       throw new Error('BUSINESS_NOT_FOUND');
+    }
+    if (this.isGooglePlacesBusiness(biz)) {
+      throw new Error('GOOGLE_PLACES_LEAD_PROHIBITED');
     }
 
     const existing = this.state.leads.find(

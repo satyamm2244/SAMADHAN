@@ -13,6 +13,7 @@ import type {
   DiscoveryState,
   EmailCampaign,
   EmailRecipientRecord,
+  GooglePlaceReference,
   Lead,
   LeadNote,
   LeadStatus,
@@ -32,6 +33,11 @@ import {
   haversineDistanceKm,
   normalizeBusinessText,
 } from '../integrations/discovery/duplicateDetector.js';
+import {
+  GOOGLE_COORDINATE_CACHE_MAX_DAYS,
+  GOOGLE_COORDINATE_CACHE_MAX_MS,
+  isGooglePlacesRecord,
+} from '../integrations/discovery/googlePlacesAdapter.js';
 import type {
   BulkLeadUpdateInput,
   BusinessSearchFilters,
@@ -48,6 +54,7 @@ import type {
   SaveLeadInput,
   UpdateLeadInput,
   UpdateVisitInput,
+  UpsertGooglePlaceReferenceInput,
 } from './repository.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -60,6 +67,7 @@ function assertNoDbError(error: { message: string; code?: string } | null, conte
 
 export class SupabasePostgresRepository implements SamadhanRepository {
   readonly mode = 'supabase' as const;
+  private readonly fallbackPlaceRefs = new Map<string, GooglePlaceReference>();
 
   constructor(
     private readonly admin: SupabaseClient,
@@ -80,6 +88,13 @@ export class SupabasePostgresRepository implements SamadhanRepository {
   }
 
   private mapBusiness(row: Record<string, unknown>): Business {
+    const sourceName = String(row.source_name || '');
+    const discoveryDate = String(row.discovery_date);
+    const isLegacyGoogle = isGooglePlacesRecord({ sourceName });
+    const expiredLegacyCoords =
+      isLegacyGoogle &&
+      Date.now() - new Date(discoveryDate).getTime() > GOOGLE_COORDINATE_CACHE_MAX_MS;
+
     return {
       id: String(row.id),
       organizationId: String(row.organization_id),
@@ -94,16 +109,17 @@ export class SupabasePostgresRepository implements SamadhanRepository {
       state: String(row.state),
       country: String(row.country),
       postalCode: (row.postal_code as string | null) ?? null,
-      latitude: row.latitude != null ? Number(row.latitude) : null,
-      longitude: row.longitude != null ? Number(row.longitude) : null,
-      coordinatesVerified: Boolean(row.coordinates_verified),
+      latitude: !expiredLegacyCoords && row.latitude != null ? Number(row.latitude) : null,
+      longitude: !expiredLegacyCoords && row.longitude != null ? Number(row.longitude) : null,
+      coordinatesVerified: !expiredLegacyCoords && Boolean(row.coordinates_verified),
       phone: (row.phone as string | null) ?? null,
       email: (row.email as string | null) ?? null,
       website: (row.website as string | null) ?? null,
       sourceId: String(row.source_id || ''),
-      sourceName: String(row.source_name || ''),
+      sourceName,
       sourceReferenceUrl: (row.source_reference_url as string | null) ?? null,
-      discoveryDate: String(row.discovery_date),
+      externalPlaceId: (row.external_place_id as string | null) ?? null,
+      discoveryDate,
       lastVerificationDate: String(row.last_verification_date),
       discoveryState: row.discovery_state as DiscoveryState,
       contactVerificationStatus:
@@ -783,6 +799,31 @@ export class SupabasePostgresRepository implements SamadhanRepository {
     };
   }
 
+  private async isGooglePlacesBusinessRow(row: {
+    source_id?: unknown;
+    source_name?: unknown;
+  }): Promise<boolean> {
+    const sourceId = row.source_id ? String(row.source_id) : null;
+    const sourceName = row.source_name ? String(row.source_name) : null;
+
+    if (isGooglePlacesRecord({ sourceId, sourceName })) {
+      return true;
+    }
+
+    if (sourceId && UUID_REGEX.test(sourceId)) {
+      const { data, error } = await this.admin
+        .from('business_sources')
+        .select('key')
+        .eq('id', sourceId)
+        .maybeSingle();
+      if (!error && data && String((data as { key?: unknown }).key) === 'google_places') {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   private async resolveSourceId(sourceKeyOrId?: string): Promise<{ id: string | null; name: string }> {
     const keyMap: Record<string, string> = {
       src_google_places: 'google_places',
@@ -810,6 +851,16 @@ export class SupabasePostgresRepository implements SamadhanRepository {
     input: CreateBusinessInput,
     actor: UserProfile,
   ): Promise<{ business: Business; duplicatePrevented: boolean; duplicateReason?: string }> {
+    if (
+      input.sourceKey === 'google_places' ||
+      (await this.isGooglePlacesBusinessRow({
+        source_id: input.sourceId,
+        source_name: input.sourceName,
+      }))
+    ) {
+      throw new Error('GOOGLE_PLACES_STORAGE_PROHIBITED');
+    }
+
     const [{ data: existingRows, error: fetchErr }, sourceInfo] = await Promise.all([
       this.admin.from('businesses').select('*').eq('organization_id', organizationId),
       this.resolveSourceId(input.sourceKey || input.sourceId),
@@ -828,6 +879,7 @@ export class SupabasePostgresRepository implements SamadhanRepository {
         city: input.city,
         latitude: input.latitude,
         longitude: input.longitude,
+        externalPlaceId: input.externalPlaceId,
       },
       existingList,
     );
@@ -891,6 +943,12 @@ export class SupabasePostgresRepository implements SamadhanRepository {
       .single();
 
     if (insErr) {
+      if (
+        insErr.code === '23514' &&
+        insErr.message?.includes('GOOGLE_PLACES_STORAGE_PROHIBITED')
+      ) {
+        throw new Error('GOOGLE_PLACES_STORAGE_PROHIBITED');
+      }
       if (insErr.code === '23505') {
         if (insertPayload.external_place_id) {
           const { data: extDup } = await this.admin
@@ -953,6 +1011,180 @@ export class SupabasePostgresRepository implements SamadhanRepository {
     });
 
     return { business, duplicatePrevented: false };
+  }
+
+  private mapGooglePlaceReference(row: Record<string, unknown>): GooglePlaceReference {
+    return {
+      id: String(row.id),
+      organizationId: String(row.organization_id),
+      placeId: String(row.place_id),
+      cachedLatitude: row.cached_latitude != null ? Number(row.cached_latitude) : null,
+      cachedLongitude: row.cached_longitude != null ? Number(row.cached_longitude) : null,
+      coordinatesCachedAt: (row.coordinates_cached_at as string | null) ?? null,
+      coordinatesExpiresAt: (row.coordinates_expires_at as string | null) ?? null,
+      linkedBusinessId: (row.linked_business_id as string | null) ?? null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+  }
+
+  private isMissingPlaceRefTableError(err: { message?: string; code?: string } | null): boolean {
+    if (!err) return false;
+    return (
+      err.code === '42P01' ||
+      err.code === 'PGRST205' ||
+      Boolean(err.message && err.message.includes('google_place_references'))
+    );
+  }
+
+  async upsertGooglePlaceReference(
+    organizationId: string,
+    input: UpsertGooglePlaceReferenceInput,
+  ): Promise<{ reference: GooglePlaceReference; alreadyExisted: boolean }> {
+    const nowDate = input.now ?? new Date();
+    const nowIso = nowDate.toISOString();
+    const placeId = input.placeId.trim();
+    const clampedDays = Math.min(
+      GOOGLE_COORDINATE_CACHE_MAX_DAYS,
+      Math.max(1, input.ttlDays ?? GOOGLE_COORDINATE_CACHE_MAX_DAYS),
+    );
+    const hasCoords =
+      typeof input.latitude === 'number' &&
+      Number.isFinite(input.latitude) &&
+      typeof input.longitude === 'number' &&
+      Number.isFinite(input.longitude);
+    const ttlMs = Math.min(GOOGLE_COORDINATE_CACHE_MAX_MS, clampedDays * 86_400_000);
+    const expiresIso = hasCoords ? new Date(nowDate.getTime() + ttlMs).toISOString() : null;
+
+    const { data: existingRow, error: findErr } = await this.admin
+      .from('google_place_references')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .eq('place_id', placeId)
+      .maybeSingle();
+
+    if (this.isMissingPlaceRefTableError(findErr)) {
+      const key = `${organizationId}:${placeId}`;
+      const existing = this.fallbackPlaceRefs.get(key);
+      if (existing) {
+        if (hasCoords) {
+          existing.cachedLatitude = input.latitude!;
+          existing.cachedLongitude = input.longitude!;
+          existing.coordinatesCachedAt = nowIso;
+          existing.coordinatesExpiresAt = expiresIso;
+        }
+        if (input.linkedBusinessId !== undefined) existing.linkedBusinessId = input.linkedBusinessId;
+        existing.updatedAt = nowIso;
+        return { reference: { ...existing }, alreadyExisted: true };
+      }
+      const created: GooglePlaceReference = {
+        id: `gpr_${crypto.randomUUID().slice(0, 12)}`,
+        organizationId,
+        placeId,
+        cachedLatitude: hasCoords ? input.latitude! : null,
+        cachedLongitude: hasCoords ? input.longitude! : null,
+        coordinatesCachedAt: hasCoords ? nowIso : null,
+        coordinatesExpiresAt: expiresIso,
+        linkedBusinessId: input.linkedBusinessId ?? null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.fallbackPlaceRefs.set(key, created);
+      return { reference: { ...created }, alreadyExisted: false };
+    }
+    assertNoDbError(findErr, 'upsertGooglePlaceReference_find');
+
+    const payload: Record<string, unknown> = {
+      organization_id: organizationId,
+      place_id: placeId,
+    };
+    if (hasCoords) {
+      payload.cached_latitude = input.latitude;
+      payload.cached_longitude = input.longitude;
+      payload.coordinates_cached_at = nowIso;
+      payload.coordinates_expires_at = expiresIso;
+    }
+    if (input.linkedBusinessId !== undefined) {
+      payload.linked_business_id = input.linkedBusinessId;
+    }
+
+    const { data: savedRow, error: upsertErr } = await this.admin
+      .from('google_place_references')
+      .upsert(payload, { onConflict: 'organization_id,place_id' })
+      .select('*')
+      .single();
+    assertNoDbError(upsertErr, 'upsertGooglePlaceReference_upsert');
+    return {
+      reference: this.mapGooglePlaceReference(savedRow as Record<string, unknown>),
+      alreadyExisted: Boolean(existingRow),
+    };
+  }
+
+  async purgeExpiredGooglePlaceCoordinates(
+    organizationId?: string,
+    now: Date = new Date(),
+  ): Promise<number> {
+    const nowIso = now.toISOString();
+    let purgedFallback = 0;
+    for (const ref of this.fallbackPlaceRefs.values()) {
+      if (organizationId && ref.organizationId !== organizationId) continue;
+      if (
+        ref.coordinatesExpiresAt &&
+        new Date(ref.coordinatesExpiresAt).getTime() <= now.getTime() &&
+        (ref.cachedLatitude !== null || ref.cachedLongitude !== null)
+      ) {
+        ref.cachedLatitude = null;
+        ref.cachedLongitude = null;
+        ref.coordinatesCachedAt = null;
+        ref.coordinatesExpiresAt = null;
+        ref.updatedAt = nowIso;
+        purgedFallback += 1;
+      }
+    }
+
+    let query = this.admin
+      .from('google_place_references')
+      .update({
+        cached_latitude: null,
+        cached_longitude: null,
+        coordinates_cached_at: null,
+        coordinates_expires_at: null,
+      })
+      .lte('coordinates_expires_at', nowIso)
+      .not('coordinates_expires_at', 'is', null);
+
+    if (organizationId) {
+      query = query.eq('organization_id', organizationId);
+    }
+
+    const { data, error } = await query.select('id');
+    if (this.isMissingPlaceRefTableError(error)) {
+      return purgedFallback;
+    }
+    assertNoDbError(error, 'purgeExpiredGooglePlaceCoordinates');
+    return (data ?? []).length + purgedFallback;
+  }
+
+  async listGooglePlaceReferences(
+    organizationId: string,
+    options?: { now?: Date },
+  ): Promise<GooglePlaceReference[]> {
+    const now = options?.now ?? new Date();
+    await this.purgeExpiredGooglePlaceCoordinates(organizationId, now);
+
+    const { data, error } = await this.admin
+      .from('google_place_references')
+      .select('*')
+      .eq('organization_id', organizationId)
+      .order('updated_at', { ascending: false });
+
+    if (this.isMissingPlaceRefTableError(error)) {
+      return Array.from(this.fallbackPlaceRefs.values())
+        .filter((r) => r.organizationId === organizationId)
+        .map((r) => ({ ...r }));
+    }
+    assertNoDbError(error, 'listGooglePlaceReferences');
+    return (data ?? []).map((r) => this.mapGooglePlaceReference(r as Record<string, unknown>));
   }
 
   // --- AI Business Radar ---
@@ -1263,6 +1495,13 @@ export class SupabasePostgresRepository implements SamadhanRepository {
       .maybeSingle();
     assertNoDbError(bizErr, 'saveLead_findBiz');
     if (!bizRow) throw new Error('BUSINESS_NOT_FOUND');
+    if (
+      await this.isGooglePlacesBusinessRow(
+        bizRow as { source_id?: unknown; source_name?: unknown },
+      )
+    ) {
+      throw new Error('GOOGLE_PLACES_LEAD_PROHIBITED');
+    }
 
     const { data: existingRow, error: exErr } = await this.admin
       .from('leads')

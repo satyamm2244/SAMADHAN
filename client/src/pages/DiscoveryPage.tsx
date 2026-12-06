@@ -30,12 +30,41 @@ import { api, ApiError } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { buildGoogleMapsDirectionsUrl, useRealGeolocation } from '../lib/maps';
 
+type IndependentSourceKey =
+  | 'manual_entry'
+  | 'public_website'
+  | 'public_announcement'
+  | 'licensed_directory';
+
+interface LiveGoogleCandidate {
+  id: string;
+  name: string;
+  category: string;
+  address: string;
+  city: string;
+  state: string;
+  country: string;
+  latitude: number | null;
+  longitude: number | null;
+  coordinatesVerified: boolean;
+  phone?: string | null;
+  email?: string | null;
+  website?: string | null;
+  sourceReferenceUrl?: string | null;
+  externalPlaceId?: string | null;
+  alreadyInCrm?: boolean;
+  existingBusinessId?: string | null;
+}
+
 export function DiscoveryPage() {
   const { user, integrationStatus } = useAuth();
   const { notify } = useToast();
   const { gps, requestLocation } = useRealGeolocation();
 
   const [businesses, setBusinesses] = useState<BusinessWithOperationalContext[]>([]);
+  const [liveGoogleCandidates, setLiveGoogleCandidates] = useState<LiveGoogleCandidate[]>([]);
+  const [liveGoogleAttribution, setLiveGoogleAttribution] = useState<string>('Powered by Google');
+  const [loadingPlaceDetailId, setLoadingPlaceDetailId] = useState<string | null>(null);
   const [categories, setCategories] = useState<BusinessCategory[]>([]);
   const [coverageNote, setCoverageNote] = useState('');
   const [loading, setLoading] = useState(true);
@@ -63,8 +92,9 @@ export function DiscoveryPage() {
   const [mobileView, setMobileView] = useState<'list' | 'map'>('list');
   const [selectedBizId, setSelectedBizId] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
+  const [pendingExternalPlaceId, setPendingExternalPlaceId] = useState<string | null>(null);
 
-  // New Business Form
+  // New Business Form (independently sourced / manually entered CRM record)
   const [newBiz, setNewBiz] = useState({
     name: '',
     category: 'Grocery & Kirana Stores',
@@ -77,6 +107,8 @@ export function DiscoveryPage() {
     phone: '',
     email: '',
     website: '',
+    sourceKey: 'manual_entry' as IndependentSourceKey,
+    sourceReferenceUrl: '',
   });
   const [creating, setCreating] = useState(false);
 
@@ -186,6 +218,26 @@ export function DiscoveryPage() {
     }
   }
 
+  function openIndependentAddModal(placeId?: string | null) {
+    setPendingExternalPlaceId(placeId || null);
+    setNewBiz({
+      name: '',
+      category: selectedCategories[0] || 'Grocery & Kirana Stores',
+      customCategory: '',
+      address: '',
+      locality: selectedLocalities[0] || '',
+      city: selectedCities[0] || 'Bengaluru',
+      state: selectedStates[0] || 'Karnataka',
+      country: selectedCountries[0] || 'India',
+      phone: '',
+      email: '',
+      website: '',
+      sourceKey: 'manual_entry',
+      sourceReferenceUrl: '',
+    });
+    setShowCreateModal(true);
+  }
+
   async function handleCreateBusiness(e: React.FormEvent) {
     e.preventDefault();
     setCreating(true);
@@ -203,14 +255,18 @@ export function DiscoveryPage() {
         phone: newBiz.phone || null,
         email: newBiz.email || null,
         website: newBiz.website || null,
+        sourceKey: newBiz.sourceKey,
+        sourceReferenceUrl: newBiz.sourceReferenceUrl.trim() || null,
+        externalPlaceId: pendingExternalPlaceId || null,
         discoveryState: 'newly_listed_online',
       });
       if (res.duplicatePrevented) {
         notify(res.message || 'Duplicate business prevented.', 'info');
       } else {
-        notify(`Registered "${res.business.name}"`, 'success');
+        notify(`Registered independent CRM record "${res.business.name}"`, 'success');
       }
       setShowCreateModal(false);
+      setPendingExternalPlaceId(null);
       setNewBiz({
         name: '',
         category: 'Grocery & Kirana Stores',
@@ -223,6 +279,8 @@ export function DiscoveryPage() {
         phone: '',
         email: '',
         website: '',
+        sourceKey: 'manual_entry',
+        sourceReferenceUrl: '',
       });
       void loadCategories();
       void fetchBusinesses();
@@ -251,18 +309,52 @@ export function DiscoveryPage() {
         centerLng: useNearby ? gps.longitude : geoPreset.center.lng,
         radiusKm: radiusKm ? Number(radiusKm) : 5,
         pageToken: nextToken || null,
-        saveToRegistry: true,
+        saveToRegistry: false,
       });
       setGoogleNextPageToken(res.nextPageToken);
+      setLiveGoogleAttribution(res.attribution || 'Powered by Google');
+      const liveItems: LiveGoogleCandidate[] = res.candidates.map((c, idx) => ({
+        ...c,
+        id: c.externalPlaceId ? `live_gp_${c.externalPlaceId}` : `live_gp_${idx}_${Date.now()}`,
+      }));
+      setLiveGoogleCandidates(liveItems);
+      if (liveItems.length > 0) {
+        setSelectedBizId(liveItems[0].id);
+      }
       notify(
-        `${res.statusMessage} (${res.savedCount} saved, ${res.duplicatesPrevented} duplicate(s) prevented) · ${res.attribution}`,
+        `${res.statusMessage} (display-only preview; ${res.placeIdsRetained ?? liveItems.length} Place ID(s) referenced) · ${res.attribution}`,
         'success',
       );
-      void fetchBusinesses();
     } catch (err) {
       notify(err instanceof ApiError ? err.message : 'Google Places discovery failed', 'error');
     } finally {
       setDiscoveringLive(false);
+    }
+  }
+
+  async function handleLoadGooglePlaceDetails(item: LiveGoogleCandidate) {
+    if (!item.externalPlaceId) return;
+    setLoadingPlaceDetailId(item.id);
+    try {
+      const res = await api.getGooglePlaceDetails(item.externalPlaceId);
+      if (res.candidate) {
+        setLiveGoogleCandidates((prev) =>
+          prev.map((c) =>
+            c.id === item.id
+              ? {
+                  ...c,
+                  ...res.candidate!,
+                  id: item.id,
+                }
+              : c,
+          ),
+        );
+        notify(`Refreshed live place details (${res.attribution || 'Powered by Google'})`, 'success');
+      }
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'Unable to fetch Place Details', 'error');
+    } finally {
+      setLoadingPlaceDetailId(null);
     }
   }
 
@@ -304,6 +396,35 @@ export function DiscoveryPage() {
   const selectedBusiness = useMemo(
     () => businesses.find((b) => b.id === selectedBizId) ?? null,
     [businesses, selectedBizId],
+  );
+
+  const selectedLiveGoogle = useMemo(
+    () => liveGoogleCandidates.find((c) => c.id === selectedBizId) ?? null,
+    [liveGoogleCandidates, selectedBizId],
+  );
+
+  const mapMarkers = useMemo(
+    () => [
+      ...liveGoogleCandidates.map((c) => ({
+        id: c.id,
+        title: c.name,
+        subtitle: `${c.category} · ${c.city} (${liveGoogleAttribution})`,
+        latitude: c.latitude,
+        longitude: c.longitude,
+        coordinatesVerified: c.coordinatesVerified,
+        sourceType: 'google_places' as const,
+      })),
+      ...businesses.map((b) => ({
+        id: b.id,
+        title: b.name,
+        subtitle: `${b.category} · ${b.city}`,
+        latitude: b.latitude,
+        longitude: b.longitude,
+        coordinatesVerified: b.coordinatesVerified,
+        sourceType: 'crm' as const,
+      })),
+    ],
+    [liveGoogleCandidates, liveGoogleAttribution, businesses],
   );
 
   const availableCountries = useMemo(
@@ -382,7 +503,7 @@ export function DiscoveryPage() {
           <Button
             size="sm"
             icon={<Plus className="h-3.5 w-3.5" />}
-            onClick={() => setShowCreateModal(true)}
+            onClick={() => openIndependentAddModal(null)}
           >
             Add Business
           </Button>
@@ -676,6 +797,133 @@ export function DiscoveryPage() {
             mobileView === 'map' ? 'hidden lg:block' : 'block'
           }`}
         >
+          {liveGoogleCandidates.length > 0 && (
+            <div className="space-y-3 rounded-[1.75rem] border border-[#01472e]/20 bg-[#e9edc9]/60 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#01472e]">
+                    Live Google Places Preview · {liveGoogleAttribution}
+                  </p>
+                  <p className="text-[11px] text-[#01472e]/75">
+                    Display-only results. Restricted Google details are never copied into your CRM.
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setLiveGoogleCandidates([])}
+                >
+                  Clear Preview
+                </Button>
+              </div>
+
+              {liveGoogleCandidates.map((item) => {
+                const isSelected = item.id === selectedBizId;
+                return (
+                  <Card
+                    key={item.id}
+                    tone={isSelected ? 'olive' : 'cream'}
+                    className={`p-4 editorial-transition ${
+                      isSelected ? 'ring-2 ring-[#01472e]' : ''
+                    }`}
+                  >
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedBizId(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') setSelectedBizId(item.id);
+                      }}
+                      className="cursor-pointer"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h2 className="text-base font-bold text-[#01472e]">{item.name}</h2>
+                          <p className="mt-0.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#01472e]/70">
+                            {item.category} · {item.city}
+                          </p>
+                        </div>
+                        <span className="rounded-full bg-[#fefae0] border border-[#01472e]/20 px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#01472e]">
+                          {item.alreadyInCrm ? 'In CRM' : 'Display Only'}
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs text-[#01472e]/80">{item.address}</p>
+                      <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[#01472e]/75">
+                        <span>{liveGoogleAttribution}</span>
+                        {item.phone && (
+                          <>
+                            <span>·</span>
+                            <span>{item.phone}</span>
+                          </>
+                        )}
+                        {item.website && (
+                          <>
+                            <span>·</span>
+                            <a
+                              href={item.website}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              Website
+                            </a>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap gap-2 border-t border-[#01472e]/10 pt-3">
+                      {item.externalPlaceId && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          loading={loadingPlaceDetailId === item.id}
+                          onClick={() => handleLoadGooglePlaceDetails(item)}
+                        >
+                          Live Details
+                        </Button>
+                      )}
+                      {item.existingBusinessId ? (
+                        <Link to={`/businesses/${item.existingBusinessId}`}>
+                          <Button size="sm" variant="primary" icon={<ExternalLink className="h-3.5 w-3.5" />}>
+                            Open CRM Record
+                          </Button>
+                        </Link>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={<Plus className="h-3.5 w-3.5" />}
+                          onClick={() => openIndependentAddModal(item.externalPlaceId)}
+                        >
+                          Add Independent CRM Record
+                        </Button>
+                      )}
+                      <a
+                        href={buildGoogleMapsDirectionsUrl({
+                          latitude: item.latitude,
+                          longitude: item.longitude,
+                          coordinatesVerified: item.coordinatesVerified,
+                          address: item.address,
+                          city: item.city,
+                          originLat: gps.latitude,
+                          originLng: gps.longitude,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <Button size="sm" variant="outline" icon={<Navigation className="h-3.5 w-3.5" />}>
+                          Directions
+                        </Button>
+                      </a>
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+
           {loading ? (
             Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-36 w-full" />)
           ) : businesses.length === 0 ? (
@@ -805,14 +1053,7 @@ export function DiscoveryPage() {
         >
           <div className="lg:sticky lg:top-20 space-y-4">
             <InteractiveMap
-              markers={businesses.map((b) => ({
-                id: b.id,
-                title: b.name,
-                subtitle: `${b.category} · ${b.city}`,
-                latitude: b.latitude,
-                longitude: b.longitude,
-                coordinatesVerified: b.coordinatesVerified,
-              }))}
+              markers={mapMarkers}
               selectedId={selectedBizId}
               onSelectMarker={(id) => setSelectedBizId(id)}
               userGps={
@@ -823,20 +1064,48 @@ export function DiscoveryPage() {
               heightClass="h-[62vh] lg:h-[480px]"
             />
 
-            {selectedBusiness && (
+            {selectedLiveGoogle ? (
               <Card tone="olive" className="p-5">
-                <div className="flex items-start justify-between gap-3">
+                <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
-                    <h3 className="font-display text-2xl uppercase">{selectedBusiness.name}</h3>
+                    <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#01472e]/70">
+                      {liveGoogleAttribution} · Display Only
+                    </p>
+                    <h3 className="font-display text-2xl uppercase">{selectedLiveGoogle.name}</h3>
                     <p className="text-xs text-[#01472e]/75">
-                      {selectedBusiness.address}, {selectedBusiness.city}, {selectedBusiness.state}
+                      {selectedLiveGoogle.address}
                     </p>
                   </div>
-                  <Link to={`/businesses/${selectedBusiness.id}`}>
-                    <Button size="sm">Open Profile</Button>
-                  </Link>
+                  {selectedLiveGoogle.existingBusinessId ? (
+                    <Link to={`/businesses/${selectedLiveGoogle.existingBusinessId}`}>
+                      <Button size="sm">Open CRM Record</Button>
+                    </Link>
+                  ) : (
+                    <Button
+                      size="sm"
+                      onClick={() => openIndependentAddModal(selectedLiveGoogle.externalPlaceId)}
+                    >
+                      Add Independent CRM Record
+                    </Button>
+                  )}
                 </div>
               </Card>
+            ) : (
+              selectedBusiness && (
+                <Card tone="olive" className="p-5">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-2xl uppercase">{selectedBusiness.name}</h3>
+                      <p className="text-xs text-[#01472e]/75">
+                        {selectedBusiness.address}, {selectedBusiness.city}, {selectedBusiness.state}
+                      </p>
+                    </div>
+                    <Link to={`/businesses/${selectedBusiness.id}`}>
+                      <Button size="sm">Open Profile</Button>
+                    </Link>
+                  </div>
+                </Card>
+              )
             )}
           </div>
         </div>
@@ -851,17 +1120,46 @@ export function DiscoveryPage() {
         >
           <Card className="max-h-[90vh] w-full max-w-lg overflow-y-auto p-6" tone="cream">
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="font-display text-2xl uppercase">Register Discovered Business</h2>
+              <h2 className="font-display text-2xl uppercase">Register Independent CRM Business</h2>
               <button
                 type="button"
-                onClick={() => setShowCreateModal(false)}
+                onClick={() => {
+                  setShowCreateModal(false);
+                  setPendingExternalPlaceId(null);
+                }}
                 aria-label="Close modal"
                 className="rounded-full bg-[#e9edc9] p-2"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {pendingExternalPlaceId && (
+              <div className="mb-3 rounded-2xl border border-[#01472e]/20 bg-[#e9edc9]/65 px-4 py-3 text-xs text-[#01472e]">
+                Google Places details cannot be copied into your CRM. Enter independently verified business information from your field visit, official website, or merchant confirmation. Allowed Place ID reference ({pendingExternalPlaceId}) will be linked for deduplication.
+              </div>
+            )}
             <form onSubmit={handleCreateBusiness} className="space-y-3">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <select
+                  value={newBiz.sourceKey}
+                  onChange={(e) =>
+                    setNewBiz({ ...newBiz, sourceKey: e.target.value as IndependentSourceKey })
+                  }
+                  className="rounded-2xl border border-[#01472e]/20 bg-[#fefae0] px-4 py-2.5 text-sm"
+                >
+                  <option value="manual_entry">Field Agent / Manual Verification</option>
+                  <option value="public_website">Public Business Website</option>
+                  <option value="public_announcement">Public Opening Announcement</option>
+                  <option value="licensed_directory">Licensed Commercial Directory</option>
+                </select>
+                <input
+                  type="url"
+                  placeholder="Verification Source URL (optional)"
+                  value={newBiz.sourceReferenceUrl}
+                  onChange={(e) => setNewBiz({ ...newBiz, sourceReferenceUrl: e.target.value })}
+                  className="rounded-2xl border border-[#01472e]/20 bg-[#fefae0] px-4 py-2.5 text-sm"
+                />
+              </div>
               <input
                 required
                 placeholder="Business Name"
@@ -940,7 +1238,13 @@ export function DiscoveryPage() {
                 className="w-full rounded-2xl border border-[#01472e]/20 bg-[#fefae0] px-4 py-2.5 text-sm"
               />
               <div className="flex justify-end gap-2 pt-3">
-                <Button variant="outline" onClick={() => setShowCreateModal(false)}>
+                <Button
+                  variant="outline"
+                  onClick={() => {
+                    setShowCreateModal(false);
+                    setPendingExternalPlaceId(null);
+                  }}
+                >
                   Cancel
                 </Button>
                 <Button type="submit" loading={creating}>

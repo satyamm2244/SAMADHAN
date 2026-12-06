@@ -42,6 +42,7 @@ export interface DuplicateCandidateInput {
   city: string;
   latitude?: number | null;
   longitude?: number | null;
+  externalPlaceId?: string | null;
 }
 
 export interface DuplicateMatchResult {
@@ -66,6 +67,18 @@ export function detectDuplicateBusiness(
 
   for (const existing of existingBusinesses) {
     if (existing.organizationId !== candidate.organizationId) continue;
+
+    if (
+      candidate.externalPlaceId &&
+      existing.externalPlaceId &&
+      candidate.externalPlaceId.trim() === existing.externalPlaceId.trim()
+    ) {
+      return {
+        isDuplicate: true,
+        reason: 'Matching Google Place ID already linked to an existing business record',
+        existingBusiness: existing,
+      };
+    }
 
     const existingName = normalizeBusinessText(existing.name);
     const existingAddress = normalizeBusinessText(existing.address);

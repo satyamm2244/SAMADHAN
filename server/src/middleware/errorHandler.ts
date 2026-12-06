@@ -52,6 +52,16 @@ const DOMAIN_STATUS_MAP: Record<string, { status: number; message: string }> = {
     status: 400,
     message: 'At least one valid business stop in your organization is required.',
   },
+  GOOGLE_PLACES_STORAGE_PROHIBITED: {
+    status: 403,
+    message:
+      'Restricted Google Places content cannot be permanently copied into the CRM database. Enter independently verified business details instead.',
+  },
+  GOOGLE_PLACES_LEAD_PROHIBITED: {
+    status: 400,
+    message:
+      'Google Places discovery results cannot be directly converted into permanent CRM leads. Create an independently verified business record first.',
+  },
 };
 
 export function errorHandler(
