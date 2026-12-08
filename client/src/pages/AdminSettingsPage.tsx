@@ -114,11 +114,18 @@ export function AdminSettingsPage() {
                   : 'Set OPENAI_API_KEY on backend',
               },
               {
+                name: 'OpenStreetMap (Overpass API)',
+                configured: Boolean(integrationStatus.discovery.osmDiscoveryConfigured),
+                detail: integrationStatus.discovery.osmDiscoveryConfigured
+                  ? 'Active for display-only discovery previews (© OpenStreetMap contributors · ODbL-1.0)'
+                  : 'Disabled via ENABLE_OSM_DISCOVERY=false',
+              },
+              {
                 name: 'Google Places Discovery',
                 configured: integrationStatus.discovery.googlePlacesConfigured,
                 detail: integrationStatus.discovery.googlePlacesConfigured
                   ? 'Live Google Places display-only search active (Place IDs + <=30d coordinates)'
-                  : 'Set GOOGLE_PLACES_API_KEY on backend',
+                  : 'Disabled by default (ENABLE_GOOGLE_PLACES=false; no Google Cloud billing required)',
               },
               {
                 name: 'Maps & Route Provider',

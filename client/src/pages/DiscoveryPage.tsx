@@ -17,8 +17,9 @@ import {
   GEOGRAPHY_PRESETS,
   type BusinessCategory,
   type BusinessWithOperationalContext,
+  type OsmDiscoveryCandidate,
 } from '@samadhan/shared';
-import { InteractiveMap } from '../components/maps/InteractiveMap';
+import { InteractiveMap, type MapViewportBounds } from '../components/maps/InteractiveMap';
 import { Button } from '../components/ui/Button';
 import { Card } from '../components/ui/Card';
 import { DataStateBanner } from '../components/ui/DataStateBanner';
@@ -56,12 +57,24 @@ interface LiveGoogleCandidate {
   existingBusinessId?: string | null;
 }
 
+interface LiveOsmCandidate extends OsmDiscoveryCandidate {
+  id: string;
+}
+
 export function DiscoveryPage() {
   const { user, integrationStatus } = useAuth();
   const { notify } = useToast();
   const { gps, requestLocation } = useRealGeolocation();
 
   const [businesses, setBusinesses] = useState<BusinessWithOperationalContext[]>([]);
+  const [liveOsmCandidates, setLiveOsmCandidates] = useState<LiveOsmCandidate[]>([]);
+  const [osmAttribution, setOsmAttribution] = useState<string>('© OpenStreetMap contributors');
+  const [osmCoverageNote, setOsmCoverageNote] = useState<string>('');
+  const [osmAreaDescription, setOsmAreaDescription] = useState<string>('');
+  const [osmCacheHit, setOsmCacheHit] = useState<boolean>(false);
+  const [discoveringOsm, setDiscoveringOsm] = useState(false);
+  const [mapBounds, setMapBounds] = useState<MapViewportBounds | null>(null);
+
   const [liveGoogleCandidates, setLiveGoogleCandidates] = useState<LiveGoogleCandidate[]>([]);
   const [liveGoogleAttribution, setLiveGoogleAttribution] = useState<string>('Powered by Google');
   const [loadingPlaceDetailId, setLoadingPlaceDetailId] = useState<string | null>(null);
@@ -93,6 +106,9 @@ export function DiscoveryPage() {
   const [selectedBizId, setSelectedBizId] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [pendingExternalPlaceId, setPendingExternalPlaceId] = useState<string | null>(null);
+  const [pendingVerificationNotice, setPendingVerificationNotice] = useState<
+    'google_places' | 'openstreetmap' | null
+  >(null);
 
   // New Business Form (independently sourced / manually entered CRM record)
   const [newBiz, setNewBiz] = useState({
@@ -218,8 +234,13 @@ export function DiscoveryPage() {
     }
   }
 
-  function openIndependentAddModal(placeId?: string | null) {
-    setPendingExternalPlaceId(placeId || null);
+  function openIndependentAddModal(
+    placeId?: string | null,
+    promptSource?: 'google_places' | 'openstreetmap' | null,
+  ) {
+    // ODbL & Google Places compliance: never copy third-party directory fields into CRM form
+    setPendingExternalPlaceId(promptSource === 'openstreetmap' ? null : placeId || null);
+    setPendingVerificationNotice(promptSource ?? (placeId ? 'google_places' : null));
     setNewBiz({
       name: '',
       category: selectedCategories[0] || 'Grocery & Kirana Stores',
@@ -267,6 +288,7 @@ export function DiscoveryPage() {
       }
       setShowCreateModal(false);
       setPendingExternalPlaceId(null);
+      setPendingVerificationNotice(null);
       setNewBiz({
         name: '',
         category: 'Grocery & Kirana Stores',
@@ -288,6 +310,63 @@ export function DiscoveryPage() {
       notify(err instanceof ApiError ? err.message : 'Failed to create business', 'error');
     } finally {
       setCreating(false);
+    }
+  }
+
+  async function handleOsmSearch(options: { useMapBounds?: boolean } = {}) {
+    setDiscoveringOsm(true);
+    try {
+      const targetCity = selectedCities[0] || 'Bengaluru';
+      const geoPreset = GEOGRAPHY_PRESETS.find((g) => g.city === targetCity) || GEOGRAPHY_PRESETS[0];
+      const useGps =
+        gps.status === 'granted' && gps.latitude != null && gps.longitude != null;
+
+      const boundsPayload =
+        options.useMapBounds && mapBounds
+          ? {
+              south: mapBounds.south,
+              west: mapBounds.west,
+              north: mapBounds.north,
+              east: mapBounds.east,
+            }
+          : null;
+
+      const res = await api.discoverOsm({
+        country: selectedCountries[0] || geoPreset.country,
+        state: selectedStates[0] || geoPreset.state,
+        city: targetCity,
+        locality: selectedLocalities[0] || null,
+        categories: selectedCategories,
+        customQuery: query.trim() || undefined,
+        centerLat: boundsPayload ? null : useGps ? gps.latitude : geoPreset.center.lat,
+        centerLng: boundsPayload ? null : useGps ? gps.longitude : geoPreset.center.lng,
+        radiusKm: radiusKm ? Math.min(15, Math.max(0.5, Number(radiusKm))) : 3,
+        bounds: boundsPayload,
+        limit: 30,
+      });
+
+      setOsmAttribution(res.attribution || '© OpenStreetMap contributors');
+      setOsmCoverageNote(res.coverageDisclosure);
+      setOsmAreaDescription(res.queryAreaDescription);
+      setOsmCacheHit(res.cacheHit);
+
+      const items: LiveOsmCandidate[] = res.candidates.map((c) => ({
+        ...c,
+        id: `live_osm_${c.osmIdentifier}`,
+      }));
+      setLiveOsmCandidates(items);
+      if (items.length > 0) {
+        setSelectedBizId(items[0].id);
+      }
+
+      notify(
+        `${res.statusMessage} · ${res.attribution} (${res.license})`,
+        items.length > 0 ? 'success' : 'info',
+      );
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'OpenStreetMap discovery failed', 'error');
+    } finally {
+      setDiscoveringOsm(false);
     }
   }
 
@@ -403,8 +482,23 @@ export function DiscoveryPage() {
     [liveGoogleCandidates, selectedBizId],
   );
 
+  const selectedLiveOsm = useMemo(
+    () => liveOsmCandidates.find((c) => c.id === selectedBizId) ?? null,
+    [liveOsmCandidates, selectedBizId],
+  );
+
   const mapMarkers = useMemo(
     () => [
+      ...liveOsmCandidates.map((c) => ({
+        id: c.id,
+        title: c.name,
+        subtitle: `${c.category} · ${c.city || c.locality || 'OpenStreetMap'} (${osmAttribution} · ODbL)`,
+        latitude: c.latitude,
+        longitude: c.longitude,
+        coordinatesVerified: c.coordinatesVerified,
+        badgeText: 'OSM',
+        sourceType: 'openstreetmap' as const,
+      })),
       ...liveGoogleCandidates.map((c) => ({
         id: c.id,
         title: c.name,
@@ -424,7 +518,7 @@ export function DiscoveryPage() {
         sourceType: 'crm' as const,
       })),
     ],
-    [liveGoogleCandidates, liveGoogleAttribution, businesses],
+    [liveOsmCandidates, osmAttribution, liveGoogleCandidates, liveGoogleAttribution, businesses],
   );
 
   const availableCountries = useMemo(
@@ -460,19 +554,34 @@ export function DiscoveryPage() {
           <Button
             variant="secondary"
             size="sm"
-            loading={discoveringLive}
-            onClick={() => handleGooglePlacesSearch(null)}
-            title={
-              integrationStatus?.discovery.googlePlacesConfigured
-                ? 'Search live Google Places API (New)'
-                : 'Requires GOOGLE_PLACES_API_KEY configured on backend'
-            }
+            loading={discoveringOsm}
+            icon={<Search className="h-3.5 w-3.5" />}
+            onClick={() => handleOsmSearch({ useMapBounds: false })}
           >
-            {integrationStatus?.discovery.googlePlacesConfigured
-              ? 'Live Google Places'
-              : 'Google Places (Setup)'}
+            Discover via OpenStreetMap
           </Button>
-          {googleNextPageToken && (
+          {mapBounds && (
+            <Button
+              variant="outline"
+              size="sm"
+              loading={discoveringOsm}
+              onClick={() => handleOsmSearch({ useMapBounds: true })}
+            >
+              Search This Map Area
+            </Button>
+          )}
+          {integrationStatus?.discovery.googlePlacesConfigured && (
+            <Button
+              variant="secondary"
+              size="sm"
+              loading={discoveringLive}
+              onClick={() => handleGooglePlacesSearch(null)}
+              title="Search live Google Places API (New)"
+            >
+              Live Google Places
+            </Button>
+          )}
+          {googleNextPageToken && integrationStatus?.discovery.googlePlacesConfigured && (
             <Button
               variant="outline"
               size="sm"
@@ -797,6 +906,152 @@ export function DiscoveryPage() {
             mobileView === 'map' ? 'hidden lg:block' : 'block'
           }`}
         >
+          {liveOsmCandidates.length > 0 && (
+            <div className="space-y-3 rounded-[1.75rem] border border-[#01472e]/20 bg-[#ccd5ae]/45 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#01472e]">
+                    OpenStreetMap Temporary Discovery Preview · {osmAttribution} (ODbL-1.0)
+                  </p>
+                  <p className="text-[11px] text-[#01472e]/80">
+                    Display-only preview{osmAreaDescription ? ` (${osmAreaDescription})` : ''}{' '}
+                    {osmCacheHit ? '· Cached' : ''} — OSM data is never stored in CRM. Independently verify details before adding a CRM record.
+                  </p>
+                  {osmCoverageNote && (
+                    <p className="mt-1 text-[11px] text-[#7c2d12]">{osmCoverageNote}</p>
+                  )}
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setLiveOsmCandidates([])}
+                >
+                  Clear OSM Preview
+                </Button>
+              </div>
+
+              {liveOsmCandidates.map((item) => {
+                const isSelected = item.id === selectedBizId;
+                return (
+                  <Card
+                    key={item.id}
+                    tone={isSelected ? 'olive' : 'cream'}
+                    className={`p-4 editorial-transition ${
+                      isSelected ? 'ring-2 ring-[#01472e]' : ''
+                    }`}
+                  >
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedBizId(item.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') setSelectedBizId(item.id);
+                      }}
+                      className="cursor-pointer"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div>
+                          <h2 className="text-base font-bold text-[#01472e]">{item.name}</h2>
+                          <p className="mt-0.5 text-xs font-semibold uppercase tracking-[0.08em] text-[#01472e]/70">
+                            {item.category}
+                            {item.city ? ` · ${item.city}` : item.locality ? ` · ${item.locality}` : ''}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          <span className="rounded-full border border-[#01472e]/20 bg-[#e9edc9] px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#01472e]">
+                            Temporary Preview
+                          </span>
+                          {item.alreadyInCrm && (
+                            <span className="rounded-full bg-[#01472e] px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.1em] text-[#fefae0]">
+                              Duplicate in CRM
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <p className="mt-2 text-xs text-[#01472e]/80">{item.address}</p>
+                      {item.alreadyInCrm && item.duplicateReason && (
+                        <p className="mt-1 text-[11px] font-medium text-[#7c2d12]">
+                          Possible CRM match: {item.duplicateReason}
+                        </p>
+                      )}
+
+                      <div className="mt-2 flex flex-wrap items-center gap-3 text-[11px] text-[#01472e]/75">
+                        <span>{item.attribution} (ODbL)</span>
+                        <span>·</span>
+                        <a
+                          href={item.sourceReferenceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="underline"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          OSM {item.osmIdentifier}
+                        </a>
+                        {item.phone && (
+                          <>
+                            <span>·</span>
+                            <span>{item.phone}</span>
+                          </>
+                        )}
+                        {item.website && (
+                          <>
+                            <span>·</span>
+                            <a
+                              href={item.website}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              Website
+                            </a>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap gap-2 border-t border-[#01472e]/10 pt-3">
+                      {item.existingBusinessId ? (
+                        <Link to={`/businesses/${item.existingBusinessId}`}>
+                          <Button size="sm" variant="primary" icon={<ExternalLink className="h-3.5 w-3.5" />}>
+                            Open CRM Record
+                          </Button>
+                        </Link>
+                      ) : (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={<Plus className="h-3.5 w-3.5" />}
+                          onClick={() => openIndependentAddModal(null, 'openstreetmap')}
+                        >
+                          Add Independent CRM Record
+                        </Button>
+                      )}
+                      <a
+                        href={buildGoogleMapsDirectionsUrl({
+                          latitude: item.latitude,
+                          longitude: item.longitude,
+                          coordinatesVerified: item.coordinatesVerified,
+                          address: item.address,
+                          city: item.city,
+                          originLat: gps.latitude,
+                          originLng: gps.longitude,
+                        })}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        <Button size="sm" variant="outline" icon={<Navigation className="h-3.5 w-3.5" />}>
+                          Directions
+                        </Button>
+                      </a>
+                    </div>
+                  </Card>
+                );
+              })}
+            </div>
+          )}
+
           {liveGoogleCandidates.length > 0 && (
             <div className="space-y-3 rounded-[1.75rem] border border-[#01472e]/20 bg-[#e9edc9]/60 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1055,7 +1310,8 @@ export function DiscoveryPage() {
             <InteractiveMap
               markers={mapMarkers}
               selectedId={selectedBizId}
-              onSelectMarker={(id) => setSelectedBizId(id)}
+              onSelectMarker={setSelectedBizId}
+              onBoundsChange={setMapBounds}
               userGps={
                 gps.status === 'granted' && gps.latitude != null && gps.longitude != null
                   ? { latitude: gps.latitude, longitude: gps.longitude }
@@ -1064,7 +1320,44 @@ export function DiscoveryPage() {
               heightClass="h-[62vh] lg:h-[480px]"
             />
 
-            {selectedLiveGoogle ? (
+            {selectedLiveOsm ? (
+              <Card tone="olive" className="p-5">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#01472e]/75">
+                      {selectedLiveOsm.attribution} (ODbL-1.0) · Temporary Discovery Preview
+                    </p>
+                    <h3 className="font-display text-2xl uppercase">{selectedLiveOsm.name}</h3>
+                    <p className="text-xs text-[#01472e]/75">{selectedLiveOsm.address}</p>
+                    <p className="mt-1 text-[11px] text-[#01472e]/75">
+                      <a
+                        href={selectedLiveOsm.sourceReferenceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="underline"
+                      >
+                        View on OpenStreetMap ({selectedLiveOsm.osmIdentifier})
+                      </a>
+                      {selectedLiveOsm.alreadyInCrm && selectedLiveOsm.duplicateReason
+                        ? ` · Duplicate warning: ${selectedLiveOsm.duplicateReason}`
+                        : ''}
+                    </p>
+                  </div>
+                  {selectedLiveOsm.existingBusinessId ? (
+                    <Link to={`/businesses/${selectedLiveOsm.existingBusinessId}`}>
+                      <Button size="sm">Open CRM Record</Button>
+                    </Link>
+                  ) : (
+                    <Button
+                      size="sm"
+                      onClick={() => openIndependentAddModal(null, 'openstreetmap')}
+                    >
+                      Add Independent CRM Record
+                    </Button>
+                  )}
+                </div>
+              </Card>
+            ) : selectedLiveGoogle ? (
               <Card tone="olive" className="p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div>
@@ -1126,6 +1419,7 @@ export function DiscoveryPage() {
                 onClick={() => {
                   setShowCreateModal(false);
                   setPendingExternalPlaceId(null);
+                  setPendingVerificationNotice(null);
                 }}
                 aria-label="Close modal"
                 className="rounded-full bg-[#e9edc9] p-2"
@@ -1133,6 +1427,11 @@ export function DiscoveryPage() {
                 <X className="h-4 w-4" />
               </button>
             </div>
+            {pendingVerificationNotice === 'openstreetmap' && (
+              <div className="mb-3 rounded-2xl border border-[#01472e]/20 bg-[#e9edc9]/65 px-4 py-3 text-xs text-[#01472e]">
+                OpenStreetMap (ODbL-1.0) discovery previews are display-only and are never copied into your CRM. Enter independently obtained and verified business information from your field visit, official website, or merchant confirmation.
+              </div>
+            )}
             {pendingExternalPlaceId && (
               <div className="mb-3 rounded-2xl border border-[#01472e]/20 bg-[#e9edc9]/65 px-4 py-3 text-xs text-[#01472e]">
                 Google Places details cannot be copied into your CRM. Enter independently verified business information from your field visit, official website, or merchant confirmation. Allowed Place ID reference ({pendingExternalPlaceId}) will be linked for deduplication.
@@ -1243,6 +1542,7 @@ export function DiscoveryPage() {
                   onClick={() => {
                     setShowCreateModal(false);
                     setPendingExternalPlaceId(null);
+                    setPendingVerificationNotice(null);
                   }}
                 >
                   Cancel

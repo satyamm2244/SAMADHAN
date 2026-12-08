@@ -15,6 +15,8 @@ import type {
   LeadStatus,
   MonitoredArea,
   Organization,
+  OsmDiscoveryCandidate,
+  OsmMapBounds,
   RoutePlan,
   UnsubscribeRecord,
   UserProfile,
@@ -136,6 +138,36 @@ export const api = {
 
   createBusiness: (payload: Record<string, unknown>) =>
     request<{ business: Business; duplicatePrevented: boolean; message?: string }>('/businesses', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  discoverOsm: (payload: {
+    country?: string;
+    state?: string;
+    city?: string;
+    locality?: string | null;
+    categories?: string[];
+    customQuery?: string;
+    centerLat?: number | null;
+    centerLng?: number | null;
+    radiusKm?: number;
+    bounds?: OsmMapBounds | null;
+    limit?: number;
+  }) =>
+    request<{
+      configured: boolean;
+      persistedToCrm: boolean;
+      retentionPolicy: string;
+      statusMessage: string;
+      attribution: string;
+      license: 'ODbL-1.0';
+      coverageDisclosure: string;
+      cacheHit: boolean;
+      queryAreaDescription: string;
+      duplicatesFound: number;
+      candidates: OsmDiscoveryCandidate[];
+    }>('/businesses/discover/osm', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

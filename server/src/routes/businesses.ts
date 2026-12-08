@@ -1,6 +1,6 @@
-import { Router } from 'express';
+import { Router, type RequestHandler } from 'express';
 import { z } from 'zod';
-import { createBusinessSchema } from '@samadhan/shared';
+import { createBusinessSchema, osmDiscoverSchema } from '@samadhan/shared';
 import type { AppConfig } from '../config.js';
 import type { SamadhanRepository } from '../db/repository.js';
 import { detectDuplicateBusiness } from '../integrations/discovery/duplicateDetector.js';
@@ -8,6 +8,7 @@ import {
   GooglePlacesAdapter,
   isGooglePlacesRecord,
 } from '../integrations/discovery/googlePlacesAdapter.js';
+import { OsmOverpassAdapter } from '../integrations/discovery/osmOverpassAdapter.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
 import { validateBody } from '../middleware/validate.js';
@@ -36,9 +37,26 @@ function parseCsvParam(val: unknown): string[] | undefined {
     .filter(Boolean);
 }
 
-export function createBusinessesRouter(repo: SamadhanRepository, config?: AppConfig) {
+export function createBusinessesRouter(
+  repo: SamadhanRepository,
+  config?: AppConfig,
+  osmDiscoveryLimiter?: RequestHandler,
+) {
   const router = Router();
-  const googlePlaces = new GooglePlacesAdapter(config?.googlePlacesApiKey || '');
+  const googlePlaces = new GooglePlacesAdapter(
+    config?.enableGooglePlaces ? config.googlePlacesApiKey || '' : '',
+  );
+  const osmOverpass = new OsmOverpassAdapter({
+    enabled: config?.enableOsmDiscovery ?? true,
+    overpassApiUrl: config?.overpassApiUrl,
+    overpassFallbackUrl: config?.overpassFallbackUrl,
+    nominatimApiUrl: config?.nominatimApiUrl,
+    userAgent: config?.osmUserAgent,
+    cacheTtlMs: config?.osmCacheTtlMs,
+    maxRadiusKm: config?.osmMaxRadiusKm,
+    minRequestIntervalMs: config?.nodeEnv === 'test' ? 0 : 500,
+  });
+  const osmLimiter: RequestHandler = osmDiscoveryLimiter ?? ((_req, _res, next) => next());
 
   router.get('/categories', async (req: AuthenticatedRequest, res, next) => {
     try {
@@ -69,6 +87,115 @@ export function createBusinessesRouter(repo: SamadhanRepository, config?: AppCon
       next(err);
     }
   });
+
+  router.post(
+    '/discover/osm',
+    osmLimiter,
+    validateBody(osmDiscoverSchema),
+    async (req: AuthenticatedRequest, res, next) => {
+      try {
+        const orgId = req.user!.organizationId;
+        const body = req.body as z.infer<typeof osmDiscoverSchema>;
+
+        const result = await osmOverpass.discoverLive({
+          organizationId: orgId,
+          country: body.country,
+          state: body.state,
+          city: body.city,
+          locality: body.locality,
+          categories: body.categories,
+          customQuery: body.customQuery,
+          centerLat: body.centerLat,
+          centerLng: body.centerLng,
+          radiusKm: body.radiusKm,
+          bounds: body.bounds,
+          limit: body.limit,
+        });
+
+        if (!result.configured) {
+          res.status(422).json({
+            error: result.statusMessage,
+            code: 'OSM_NOT_CONFIGURED',
+            configured: false,
+          });
+          return;
+        }
+
+        if (!result.ok) {
+          const statusCode =
+            result.errorCode === 'OSM_RATE_LIMITED'
+              ? 429
+              : result.errorCode === 'OSM_OVERPASS_BUSY'
+                ? 503
+                : result.errorCode === 'OSM_TIMEOUT'
+                  ? 504
+                  : result.errorCode === 'OSM_BOUNDS_TOO_LARGE' ||
+                      result.errorCode === 'OSM_LOCATION_REQUIRED' ||
+                      result.errorCode === 'OSM_CLIENT_ERROR'
+                    ? 400
+                    : 502;
+          res.status(statusCode).json({
+            error: result.statusMessage,
+            code: result.errorCode || 'OSM_UPSTREAM_ERROR',
+            configured: true,
+            attribution: result.attribution,
+            license: result.license,
+            coverageDisclosure: result.coverageDisclosure,
+          });
+          return;
+        }
+
+        // Transient candidate-to-CRM matching for duplicate warnings only; never persists OSM data
+        const existingBusinesses = await repo.searchBusinesses(orgId, {});
+        let duplicatesFound = 0;
+
+        const enrichedCandidates = result.candidates.map((candidate) => {
+          const crmDup = detectDuplicateBusiness(
+            {
+              organizationId: orgId,
+              name: candidate.name,
+              address: candidate.address,
+              city: candidate.city || body.city || '',
+              latitude: candidate.latitude,
+              longitude: candidate.longitude,
+              externalPlaceId: null,
+            },
+            existingBusinesses,
+          );
+
+          if (crmDup.isDuplicate) {
+            duplicatesFound += 1;
+          }
+
+          return {
+            ...candidate,
+            displayOnly: true as const,
+            alreadyInCrm: crmDup.isDuplicate,
+            existingBusinessId: crmDup.existingBusiness?.id ?? null,
+            duplicateReason: crmDup.reason ?? null,
+          };
+        });
+
+        res.json({
+          configured: true,
+          persistedToCrm: false,
+          retentionPolicy:
+            'Display-only ODbL preview. OpenStreetMap names, addresses, contacts, coordinates, and OSM identifiers are never saved into the CRM database. Independently verify details before creating a CRM record.',
+          statusMessage: result.statusMessage,
+          attribution: result.attribution,
+          license: result.license,
+          coverageDisclosure: result.coverageDisclosure,
+          cacheHit: result.cacheHit,
+          fallbackUsed: Boolean(result.fallbackUsed),
+          queryAreaDescription: result.queryAreaDescription,
+          duplicatesFound,
+          candidates: enrichedCandidates,
+        });
+      } catch (err) {
+        next(err);
+      }
+    },
+  );
 
   router.post(
     '/discover/google-places',

@@ -152,7 +152,11 @@ export function createApp(options: CreateAppOptions = {}) {
   );
   app.use('/api/integrations', requireAuth, createIntegrationsRouter(config));
   app.use('/api/dashboard', requireAuth, createDashboardRouter(repository));
-  app.use('/api/businesses', requireAuth, createBusinessesRouter(repository, config));
+  app.use(
+    '/api/businesses',
+    requireAuth,
+    createBusinessesRouter(repository, config, rateLimitSubsystem.osmDiscoveryLimiter),
+  );
   app.use('/api/radar', requireAuth, createRadarRouter(repository, config));
   app.use('/api/leads', requireAuth, createLeadsRouter(repository));
   app.use('/api/field-ops', requireAuth, createFieldOpsRouter(repository));

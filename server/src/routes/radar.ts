@@ -5,6 +5,7 @@ import type { AppConfig } from '../config.js';
 import type { SamadhanRepository } from '../db/repository.js';
 import { GooglePlacesAdapter } from '../integrations/discovery/googlePlacesAdapter.js';
 import { LicensedDirectoryAdapter } from '../integrations/discovery/licensedDirectoryAdapter.js';
+import { OsmOverpassAdapter } from '../integrations/discovery/osmOverpassAdapter.js';
 import { PublicOpeningAdapter } from '../integrations/discovery/publicOpeningAdapter.js';
 import type { AuthenticatedRequest } from '../middleware/auth.js';
 import { requireRole } from '../middleware/rbac.js';
@@ -14,7 +15,17 @@ export function createRadarRouter(repo: SamadhanRepository, config: AppConfig) {
   const router = Router();
 
   const adapters = [
-    new GooglePlacesAdapter(config.googlePlacesApiKey),
+    new OsmOverpassAdapter({
+      enabled: config.enableOsmDiscovery ?? true,
+      overpassApiUrl: config.overpassApiUrl,
+      overpassFallbackUrl: config.overpassFallbackUrl,
+      nominatimApiUrl: config.nominatimApiUrl,
+      userAgent: config.osmUserAgent,
+      cacheTtlMs: config.osmCacheTtlMs,
+      maxRadiusKm: config.osmMaxRadiusKm,
+      minRequestIntervalMs: config.nodeEnv === 'test' ? 0 : 500,
+    }),
+    new GooglePlacesAdapter(config.enableGooglePlaces ? config.googlePlacesApiKey : ''),
     new LicensedDirectoryAdapter(config.licensedDirectoryBaseUrl, config.licensedDirectoryApiKey),
     new PublicOpeningAdapter(),
   ];
@@ -105,6 +116,18 @@ export function createRadarRouter(repo: SamadhanRepository, config: AppConfig) {
         const discoveryEventsRecorded = [];
 
         for (const adapter of adapters) {
+          if (adapter.key === 'openstreetmap') {
+            adapterReports.push({
+              adapterKey: adapter.key,
+              adapterName: adapter.name,
+              configured: adapter.isConfigured(),
+              statusMessage:
+                'OpenStreetMap (Overpass API) is reserved for on-demand display-only previews in Business Discovery to comply with ODbL and public Overpass usage policies (never bulk-persisted into CRM).',
+              candidateCount: 0,
+            });
+            continue;
+          }
+
           const result = await adapter.discover(query);
 
           if (adapter.key === 'google_places') {

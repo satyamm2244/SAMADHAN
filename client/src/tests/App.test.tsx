@@ -1,16 +1,27 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import L from 'leaflet';
 import { InteractiveMap } from '../components/maps/InteractiveMap';
+import { ToastProvider } from '../components/ui/Toast';
+import { api } from '../lib/api';
 import { AuthProvider } from '../lib/auth';
-import { buildGoogleMapsDirectionsUrl, getGoogleMapsBrowserKey } from '../lib/maps';
+import {
+  __resetGoogleMapsLoaderForTests,
+  buildGoogleMapsDirectionsUrl,
+  getGoogleMapsBrowserKey,
+  loadGoogleMapsApi,
+} from '../lib/maps';
 import { AuthPage } from '../pages/AuthPage';
+import { DiscoveryPage } from '../pages/DiscoveryPage';
 
 describe('SAMADHAN Frontend & Navigation Utilities', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    __resetGoogleMapsLoaderForTests();
     delete window.google;
+    delete window.gm_authFailure;
   });
 
   it('renders AuthPage with editorial brand identity and sandbox login presets', () => {
@@ -85,7 +96,8 @@ describe('SAMADHAN Frontend & Navigation Utilities', () => {
     expect(leafletMarkerSpy).toHaveBeenCalledWith([12.98, 77.65], expect.any(Object));
   });
 
-  it('renders both Google Places and CRM markers when using Google Maps JS mode', async () => {
+  it('renders both Google Places and CRM markers when Google Maps is explicitly enabled', async () => {
+    vi.stubEnv('VITE_ENABLE_GOOGLE_MAPS', 'true');
     vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'AIzaSyMockBrowserMapsKey12345');
 
     const createdMarkers: Array<{ title?: string; position: { lat: number; lng: number } }> = [];
@@ -160,10 +172,409 @@ describe('SAMADHAN Frontend & Navigation Utilities', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Map: Google Maps/i)).toBeInTheDocument();
+      expect(createdMarkers.map((m) => m.title)).toEqual(['Live Google Spot', 'Verified CRM Spot']);
     });
 
-    expect(createdMarkers.map((m) => m.title)).toEqual(['Live Google Spot', 'Verified CRM Spot']);
     expect(screen.getByText(/Pinned 2 verified location\(s\)/i)).toBeInTheDocument();
     expect(screen.getByText(/1 omitted \(unverified coordinates\)/i)).toBeInTheDocument();
+  });
+
+  it('renders OpenStreetMap preview markers on Leaflet with ODbL attribution', () => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+    const leafletMarkerSpy = vi.spyOn(L, 'marker');
+
+    render(
+      <InteractiveMap
+        markers={[
+          {
+            id: 'live_osm_node/1001',
+            title: 'OSM Preview Roastery',
+            latitude: 12.9716,
+            longitude: 77.5946,
+            coordinatesVerified: true,
+            sourceType: 'openstreetmap',
+          },
+          {
+            id: 'crm_1',
+            title: 'Verified CRM Spot',
+            latitude: 12.98,
+            longitude: 77.65,
+            coordinatesVerified: true,
+            sourceType: 'crm',
+          },
+        ]}
+      />,
+    );
+
+    expect(leafletMarkerSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByText(/Pinned 2 verified location\(s\) \(1 OSM preview\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/Data: © OpenStreetMap contributors \(ODbL\)/i)).toBeInTheDocument();
+  });
+
+  it('discovers temporary OSM previews on DiscoveryPage with attribution, duplicate warning, and blank independent CRM modal', async () => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+
+    vi.spyOn(api, 'getCategories').mockResolvedValue({
+      categories: [
+        { id: 'cat_1', name: 'Restaurants & Cafes', slug: 'restaurants-cafes', isCustom: false },
+      ],
+    });
+    vi.spyOn(api, 'searchBusinesses').mockResolvedValue({
+      items: [],
+      pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+      coverageDisclosure: 'Non-exhaustive CRM index.',
+    });
+    vi.spyOn(api, 'discoverOsm').mockResolvedValue({
+      configured: true,
+      persistedToCrm: false,
+      retentionPolicy: 'Display-only ODbL preview.',
+      statusMessage: 'Fetched 2 OpenStreetMap POI(s) for 3 km around Bengaluru',
+      attribution: '© OpenStreetMap contributors',
+      license: 'ODbL-1.0',
+      coverageDisclosure: 'OpenStreetMap data is community-contributed and may be incomplete.',
+      cacheHit: false,
+      queryAreaDescription: '3 km around Bengaluru',
+      duplicatesFound: 1,
+      candidates: [
+        {
+          osmType: 'node',
+          osmId: 1001,
+          osmIdentifier: 'node/1001',
+          name: 'OSM Preview Cafe',
+          category: 'Restaurants & Cafes',
+          osmTags: { amenity: 'cafe' },
+          address: '10 Church Street, Bengaluru',
+          locality: 'MG Road',
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          country: 'India',
+          latitude: 12.975,
+          longitude: 77.605,
+          coordinatesVerified: true,
+          phone: '+91 80 1234 5678',
+          email: null,
+          website: 'https://osm-cafe.example',
+          sourceReferenceUrl: 'https://www.openstreetmap.org/node/1001',
+          attribution: '© OpenStreetMap contributors',
+          license: 'ODbL-1.0',
+          displayOnly: true,
+          alreadyInCrm: false,
+          existingBusinessId: null,
+          duplicateReason: null,
+        },
+        {
+          osmType: 'way',
+          osmId: 2002,
+          osmIdentifier: 'way/2002',
+          name: 'Existing CRM Bistro',
+          category: 'Restaurants & Cafes',
+          osmTags: { amenity: 'restaurant' },
+          address: '20 MG Road, Bengaluru',
+          locality: 'MG Road',
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          country: 'India',
+          latitude: 12.976,
+          longitude: 77.606,
+          coordinatesVerified: true,
+          phone: null,
+          email: null,
+          website: null,
+          sourceReferenceUrl: 'https://www.openstreetmap.org/way/2002',
+          attribution: '© OpenStreetMap contributors',
+          license: 'ODbL-1.0',
+          displayOnly: true,
+          alreadyInCrm: true,
+          existingBusinessId: 'biz_existing_1',
+          duplicateReason: 'Exact normalized name, city, and address match',
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ToastProvider>
+            <DiscoveryPage />
+          </ToastProvider>
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    const osmBtn = await screen.findByRole('button', { name: /Discover via OpenStreetMap/i });
+    expect(screen.queryByRole('button', { name: /Google Places/i })).not.toBeInTheDocument();
+
+    fireEvent.click(osmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/OpenStreetMap Temporary Discovery Preview/i)).toBeInTheDocument();
+    });
+
+    expect(screen.getAllByText('OSM Preview Cafe').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/Duplicate in CRM/i)).toBeInTheDocument();
+    expect(screen.getByText(/OSM node\/1001/i)).toBeInTheDocument();
+    expect(screen.getByText(/OpenStreetMap data is community-contributed/i)).toBeInTheDocument();
+
+    // Clicking Add Independent CRM Record opens an empty independent verification form (never copies OSM data)
+    const addButtons = screen.getAllByRole('button', { name: /Add Independent CRM Record/i });
+    fireEvent.click(addButtons[0]);
+
+    expect(screen.getByText(/Register Independent CRM Business/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/OpenStreetMap \(ODbL-1\.0\) discovery previews are display-only and are never copied into your CRM/i),
+    ).toBeInTheDocument();
+
+    const nameInput = screen.getByPlaceholderText('Business Name') as HTMLInputElement;
+    const addressInput = screen.getByPlaceholderText('Street Address') as HTMLInputElement;
+    expect(nameInput.value).toBe('');
+    expect(addressInput.value).toBe('');
+  });
+
+  it('keeps Google Maps disabled by default even when VITE_GOOGLE_MAPS_API_KEY is set', () => {
+    vi.stubEnv('VITE_ENABLE_GOOGLE_MAPS', 'false');
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'AIzaSyMockUnusedBrowserKey12345');
+
+    expect(getGoogleMapsBrowserKey()).toBe('');
+
+    render(
+      <InteractiveMap
+        markers={[
+          {
+            id: 'crm_default',
+            title: 'Default Leaflet CRM Marker',
+            latitude: 12.9716,
+            longitude: 77.5946,
+            coordinatesVerified: true,
+            sourceType: 'crm',
+          },
+        ]}
+      />,
+    );
+
+    expect(screen.getByText(/Map: OpenStreetMap/i)).toBeInTheDocument();
+    expect(document.querySelector('script[data-samadhan-google-maps="true"]')).toBeNull();
+  });
+
+  it('falls back to Leaflet when window.gm_authFailure fires and preserves markers and selection', async () => {
+    vi.stubEnv('VITE_ENABLE_GOOGLE_MAPS', 'true');
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'AIzaSyMockBillingDisabledKey12345');
+
+    const removeIdleListener = vi.fn();
+    const markerSetMap = vi.fn();
+    const polySetMap = vi.fn();
+
+    class MockMap {
+      setCenter = vi.fn();
+      setZoom = vi.fn();
+      fitBounds = vi.fn();
+      addListener = vi.fn(() => ({ remove: removeIdleListener }));
+    }
+    class MockMarker {
+      setMap = markerSetMap;
+      addListener = vi.fn();
+    }
+    class MockPolyline {
+      setMap = polySetMap;
+    }
+    class MockInfoWindow {
+      open = vi.fn();
+      close = vi.fn();
+    }
+    class MockLatLngBounds {
+      extend = vi.fn();
+    }
+    class MockSize {}
+    class MockPoint {}
+
+    window.google = {
+      maps: {
+        Map: MockMap as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Map'],
+        Marker: MockMarker as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Marker'],
+        Polyline: MockPolyline as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Polyline'],
+        InfoWindow: MockInfoWindow as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['InfoWindow'],
+        LatLngBounds: MockLatLngBounds as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['LatLngBounds'],
+        Size: MockSize as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Size'],
+        Point: MockPoint as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Point'],
+      },
+    };
+
+    const onSelectMarker = vi.fn();
+    const clickHandlers = new Map<string, () => void>();
+    const origMarker = L.marker;
+    const leafletMarkerSpy = vi.spyOn(L, 'marker').mockImplementation((latlng, opts) => {
+      const m = origMarker(latlng, opts);
+      const origOn = m.on.bind(m);
+      vi.spyOn(m, 'on').mockImplementation(((ev: string, fn: () => void) => {
+        if (ev === 'click') {
+          const coords = Array.isArray(latlng) ? `${latlng[0]},${latlng[1]}` : 'pos';
+          clickHandlers.set(coords, fn);
+        }
+        return origOn(ev, fn);
+      }) as typeof m.on);
+      return m;
+    });
+
+    render(
+      <InteractiveMap
+        drawPolyline
+        onSelectMarker={onSelectMarker}
+        markers={[
+          {
+            id: 'gp_1',
+            title: 'Google Spot',
+            latitude: 12.97,
+            longitude: 77.64,
+            coordinatesVerified: true,
+            sourceType: 'google_places',
+          },
+          {
+            id: 'live_osm_node/10',
+            title: 'OSM Fallback Spot',
+            latitude: 12.975,
+            longitude: 77.605,
+            coordinatesVerified: true,
+            sourceType: 'openstreetmap',
+          },
+          {
+            id: 'crm_1',
+            title: 'CRM Fallback Spot',
+            latitude: 12.98,
+            longitude: 77.65,
+            coordinatesVerified: true,
+            sourceType: 'crm',
+          },
+        ]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Map: Google Maps/i)).toBeInTheDocument();
+    });
+
+    // Simulate asynchronous Google Maps billing/auth failure inside act()
+    expect(typeof window.gm_authFailure).toBe('function');
+    act(() => {
+      window.gm_authFailure!();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText(/Map: OpenStreetMap/i)).toBeInTheDocument();
+    });
+
+    expect(removeIdleListener).toHaveBeenCalledTimes(1);
+    expect(markerSetMap).toHaveBeenCalledWith(null);
+    expect(polySetMap).toHaveBeenCalledWith(null);
+
+    expect(screen.getByText(/gm_authFailure/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(/1 Google Places marker\(s\) omitted: Google Places results cannot be plotted on a non-Google map/i),
+    ).toBeInTheDocument();
+    expect(leafletMarkerSpy).toHaveBeenCalledTimes(2);
+
+    // Clicking the rendered OSM Leaflet marker still triggers selection callback after fallback
+    const osmHandler = clickHandlers.get('12.975,77.605');
+    expect(osmHandler).toBeDefined();
+    osmHandler!();
+    expect(onSelectMarker).toHaveBeenCalledWith('live_osm_node/10');
+  });
+
+  it('detaches Google Maps markers, polylines, and idle listener on component unmount', async () => {
+    vi.stubEnv('VITE_ENABLE_GOOGLE_MAPS', 'true');
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', 'AIzaSyMockUnmountCleanupKey12345');
+
+    const removeIdleListener = vi.fn();
+    const markerSetMap = vi.fn();
+    const polySetMap = vi.fn();
+
+    class MockMap {
+      setCenter = vi.fn();
+      setZoom = vi.fn();
+      fitBounds = vi.fn();
+      addListener = vi.fn(() => ({ remove: removeIdleListener }));
+    }
+    class MockMarker {
+      setMap = markerSetMap;
+      addListener = vi.fn();
+    }
+    class MockPolyline {
+      setMap = polySetMap;
+    }
+    class MockInfoWindow {
+      open = vi.fn();
+      close = vi.fn();
+    }
+    class MockLatLngBounds {
+      extend = vi.fn();
+    }
+    class MockSize {}
+    class MockPoint {}
+
+    window.google = {
+      maps: {
+        Map: MockMap as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Map'],
+        Marker: MockMarker as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Marker'],
+        Polyline: MockPolyline as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Polyline'],
+        InfoWindow: MockInfoWindow as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['InfoWindow'],
+        LatLngBounds: MockLatLngBounds as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['LatLngBounds'],
+        Size: MockSize as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Size'],
+        Point: MockPoint as unknown as NonNullable<NonNullable<typeof window.google>['maps']>['Point'],
+      },
+    };
+
+    const { unmount } = render(
+      <InteractiveMap
+        drawPolyline
+        markers={[
+          {
+            id: 'crm_1',
+            title: 'Stop 1',
+            latitude: 12.97,
+            longitude: 77.6,
+            coordinatesVerified: true,
+            sourceType: 'crm',
+          },
+          {
+            id: 'crm_2',
+            title: 'Stop 2',
+            latitude: 12.98,
+            longitude: 77.61,
+            coordinatesVerified: true,
+            sourceType: 'crm',
+          },
+        ]}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/Map: Google Maps/i)).toBeInTheDocument();
+      expect(markerSetMap).toHaveBeenCalledTimes(0);
+    });
+
+    unmount();
+
+    expect(removeIdleListener).toHaveBeenCalledTimes(1);
+    expect(markerSetMap).toHaveBeenCalledWith(null);
+    expect(polySetMap).toHaveBeenCalledWith(null);
+  });
+
+  it('removes reused Google Maps script listeners when authentication fails before script load completes', async () => {
+    vi.stubEnv('VITE_ENABLE_GOOGLE_MAPS', 'true');
+
+    const existingScript = document.createElement('script');
+    existingScript.dataset.samadhanGoogleMaps = 'true';
+    document.head.appendChild(existingScript);
+    const removeSpy = vi.spyOn(existingScript, 'removeEventListener');
+
+    try {
+      const promise = loadGoogleMapsApi('AIzaSyMockReusedScriptKey12345');
+      expect(typeof window.gm_authFailure).toBe('function');
+      window.gm_authFailure!();
+
+      await expect(promise).rejects.toThrow(/authentication failed/i);
+      expect(removeSpy).toHaveBeenCalledWith('load', expect.any(Function));
+      expect(removeSpy).toHaveBeenCalledWith('error', expect.any(Function));
+    } finally {
+      existingScript.remove();
+    }
   });
 });

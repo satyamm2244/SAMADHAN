@@ -5,10 +5,23 @@ export interface GoogleLatLngLiteral {
   lng: number;
 }
 
+export interface GoogleMapsEventListener {
+  remove(): void;
+}
+
 export interface GoogleMapInstance {
   setCenter(latLng: GoogleLatLngLiteral): void;
   setZoom(zoom: number): void;
   fitBounds(bounds: GoogleLatLngBoundsInstance, padding?: number): void;
+  addListener?: (eventName: string, handler: () => void) => GoogleMapsEventListener | void;
+  getBounds?: () =>
+    | {
+        getSouthWest(): { lat(): number; lng(): number };
+        getNorthEast(): { lat(): number; lng(): number };
+      }
+    | null
+    | undefined;
+  getCenter?: () => { lat(): number; lng(): number } | null | undefined;
 }
 
 export interface GoogleLatLngBoundsInstance {
@@ -73,10 +86,16 @@ declare global {
     google?: {
       maps?: GoogleMapsNamespace;
     };
+    gm_authFailure?: () => void;
   }
 }
 
+export function isGoogleMapsEnabled(): boolean {
+  return String(import.meta.env.VITE_ENABLE_GOOGLE_MAPS || '').toLowerCase() === 'true';
+}
+
 export function getGoogleMapsBrowserKey(): string {
+  if (!isGoogleMapsEnabled()) return '';
   const key = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY || '').trim();
   if (key.length < 10) return '';
   const lower = key.toLowerCase();
@@ -87,6 +106,58 @@ export function getGoogleMapsBrowserKey(): string {
 }
 
 let googleMapsPromise: Promise<GoogleMapsNamespace> | null = null;
+let googleMapsAuthFailed = false;
+const authFailureListeners = new Set<() => void>();
+
+export function subscribeGoogleMapsAuthFailure(listener: () => void): () => void {
+  authFailureListeners.add(listener);
+  return () => {
+    authFailureListeners.delete(listener);
+  };
+}
+
+export function hasGoogleMapsAuthFailed(): boolean {
+  return googleMapsAuthFailed;
+}
+
+export function triggerGoogleMapsAuthFailure(): void {
+  googleMapsAuthFailed = true;
+  googleMapsPromise = null;
+  for (const listener of authFailureListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function __resetGoogleMapsLoaderForTests(): void {
+  googleMapsPromise = null;
+  googleMapsAuthFailed = false;
+  authFailureListeners.clear();
+}
+
+function ensureAuthFailureHook(): void {
+  if (typeof window === 'undefined') return;
+  const current = window.gm_authFailure as ((...args: unknown[]) => void) & {
+    __samadhanHooked?: boolean;
+  } | undefined;
+  if (current?.__samadhanHooked) return;
+  const previous = current;
+  const handler = (...args: unknown[]) => {
+    if (typeof previous === 'function') {
+      try {
+        previous(...args);
+      } catch {
+        // Ignore previous handler errors
+      }
+    }
+    triggerGoogleMapsAuthFailure();
+  };
+  (handler as typeof handler & { __samadhanHooked?: boolean }).__samadhanHooked = true;
+  window.gm_authFailure = handler;
+}
 
 function isGoogleMapsReady(): boolean {
   const maps = window.google?.maps;
@@ -129,6 +200,16 @@ export function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> 
     return Promise.reject(new Error('Google Maps requires a browser DOM'));
   }
 
+  if (!isGoogleMapsEnabled()) {
+    return Promise.reject(new Error('Google Maps is disabled (VITE_ENABLE_GOOGLE_MAPS=false)'));
+  }
+
+  if (googleMapsAuthFailed) {
+    return Promise.reject(new Error('Google Maps authentication failed; using OpenStreetMap fallback.'));
+  }
+
+  ensureAuthFailureHook();
+
   if (isGoogleMapsReady() && window.google?.maps) {
     return Promise.resolve(window.google.maps);
   }
@@ -140,9 +221,29 @@ export function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> 
   googleMapsPromise = new Promise<GoogleMapsNamespace>((resolve, reject) => {
     const callbackName = '__samadhanGoogleMapsInit';
     const globalWindow = window as unknown as Record<string, unknown>;
+    let settled = false;
+    let cleanupListeners: (() => void) | null = null;
+
+    const cleanup = () => {
+      cleanupListeners?.();
+      cleanupListeners = null;
+      unsubscribeAuth();
+      window.clearTimeout(timeout);
+      delete globalWindow[callbackName];
+    };
+
+    const unsubscribeAuth = subscribeGoogleMapsAuthFailure(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      googleMapsPromise = null;
+      reject(new Error('Google Maps authentication failed; using OpenStreetMap fallback.'));
+    });
 
     const timeout = window.setTimeout(() => {
-      delete globalWindow[callbackName];
+      if (settled) return;
+      settled = true;
+      cleanup();
       googleMapsPromise = null;
       reject(new Error('Google Maps JavaScript API load timed out'));
     }, 25_000);
@@ -150,13 +251,22 @@ export function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> 
     const finalize = () => {
       hydrateGoogleMapsLibraries()
         .then((ns) => {
-          window.clearTimeout(timeout);
-          delete globalWindow[callbackName];
+          if (settled) return;
+          if (googleMapsAuthFailed) {
+            settled = true;
+            cleanup();
+            googleMapsPromise = null;
+            reject(new Error('Google Maps authentication failed; using OpenStreetMap fallback.'));
+            return;
+          }
+          settled = true;
+          cleanup();
           resolve(ns);
         })
         .catch((err) => {
-          window.clearTimeout(timeout);
-          delete globalWindow[callbackName];
+          if (settled) return;
+          settled = true;
+          cleanup();
           googleMapsPromise = null;
           reject(err instanceof Error ? err : new Error('Google Maps failed to initialize'));
         });
@@ -170,16 +280,24 @@ export function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> 
         finalize();
         return;
       }
-      existingScript.addEventListener('load', finalize, { once: true });
-      existingScript.addEventListener(
-        'error',
-        () => {
-          window.clearTimeout(timeout);
-          googleMapsPromise = null;
-          reject(new Error('Failed to load Google Maps script'));
-        },
-        { once: true },
-      );
+      const onExistingLoad = () => {
+        cleanupListeners?.();
+        cleanupListeners = null;
+        finalize();
+      };
+      const onExistingError = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        googleMapsPromise = null;
+        reject(new Error('Failed to load Google Maps script'));
+      };
+      cleanupListeners = () => {
+        existingScript.removeEventListener('load', onExistingLoad);
+        existingScript.removeEventListener('error', onExistingError);
+      };
+      existingScript.addEventListener('load', onExistingLoad);
+      existingScript.addEventListener('error', onExistingError);
       return;
     }
 
@@ -192,8 +310,9 @@ export function loadGoogleMapsApi(apiKey: string): Promise<GoogleMapsNamespace> 
     script.defer = true;
 
     script.onerror = () => {
-      window.clearTimeout(timeout);
-      delete globalWindow[callbackName];
+      if (settled) return;
+      settled = true;
+      cleanup();
       googleMapsPromise = null;
       reject(new Error('Unable to load Google Maps JavaScript API'));
     };

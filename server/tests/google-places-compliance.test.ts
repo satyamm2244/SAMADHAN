@@ -30,6 +30,7 @@ function makeComplianceTestApp() {
       supabaseServiceRoleKey: '',
       openaiApiKey: '',
       openaiModel: 'gpt-4o-mini',
+      enableGooglePlaces: true,
       googlePlacesApiKey: 'AIzaSyMockComplianceTestKey12345',
       licensedDirectoryApiKey: '',
       licensedDirectoryBaseUrl: '',

@@ -26,6 +26,7 @@ All protected routes require `Authorization: Bearer <token>`. Role and organizat
 - `GET /api/businesses/categories` — Lists standard + organization custom categories.
 - `POST /api/businesses/categories` — Creates a custom business category for the organization.
 - `GET /api/businesses/sources` — Lists configured and available data source attributions.
+- `POST /api/businesses/discover/osm` — Runs bounded OpenStreetMap Overpass API discovery (`categories`, `customQuery`, `city`/`centerLat`/`centerLng`/`radiusKm`, or map `bounds`). Returns ephemeral display-only candidates (`persistedToCrm: false`, `license: 'ODbL-1.0'`, `© OpenStreetMap contributors`) with transient duplicate warnings against organization CRM records.
 - `GET /api/businesses/export/csv` *(super_admin, organization_admin, sales_manager)* — Exports filtered business records as CSV.
 
 ## AI Business Radar (`/api/radar`)

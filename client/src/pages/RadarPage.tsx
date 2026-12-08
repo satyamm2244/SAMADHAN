@@ -148,7 +148,7 @@ export function RadarPage() {
       />
 
       {/* Source Adapter Status Strip */}
-      <div className="grid gap-3 sm:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {adapters.map((adapter) => (
           <Card key={adapter.key} tone={adapter.configured ? 'sage' : 'cream'} className="p-4">
             <div className="flex items-center justify-between gap-2">

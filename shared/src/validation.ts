@@ -90,6 +90,34 @@ export const createBusinessSchema = z.object({
   notes: z.string().trim().max(1000).optional().nullable(),
 });
 
+export const osmMapBoundsSchema = z
+  .object({
+    south: z.number().min(-90).max(90),
+    west: z.number().min(-180).max(180),
+    north: z.number().min(-90).max(90),
+    east: z.number().min(-180).max(180),
+  })
+  .refine((b) => b.north > b.south && b.east > b.west, {
+    message: 'Map bounds must have north > south and east > west',
+  })
+  .refine((b) => b.north - b.south <= 0.35 && b.east - b.west <= 0.35, {
+    message: 'Map bounds area is too large for a single Overpass query (max 0.35 degrees span). Zoom in closer.',
+  });
+
+export const osmDiscoverSchema = z.object({
+  country: z.string().trim().max(120).optional().default('India'),
+  state: z.string().trim().max(120).optional().default(''),
+  city: z.string().trim().max(120).optional().default(''),
+  locality: z.string().trim().max(120).optional().nullable(),
+  categories: z.array(z.string().trim().min(1).max(100)).max(10).default([]),
+  customQuery: z.string().trim().max(80).optional().default(''),
+  centerLat: z.number().min(-90).max(90).optional().nullable(),
+  centerLng: z.number().min(-180).max(180).optional().nullable(),
+  radiusKm: z.number().min(0.5).max(15).default(3),
+  bounds: osmMapBoundsSchema.optional().nullable(),
+  limit: z.number().int().min(1).max(60).default(30),
+});
+
 export const createMonitoredAreaSchema = z.object({
   name: z.string().trim().min(2).max(120),
   country: z.string().trim().min(2).max(120),

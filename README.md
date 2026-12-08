@@ -42,12 +42,17 @@ SAMADHAN is a commercial, industry-independent AI-powered universal business dis
 npm install
 ```
 
-### 2. Environment Setup
-Copy `.env.example` to `.env` and fill in your credentials where applicable:
+### 2. Environment Setup & Development Modes (`local_sandbox` vs `supabase`)
+Copy `.env.example` to `.env` (and `client/.env.example` to `client/.env`) and adjust values for your local environment:
 ```bash
 cp .env.example .env
+cp client/.env.example client/.env
 ```
-> **Security Note:** Never commit `.env` files or place secret API keys (`SUPABASE_SERVICE_ROLE_KEY`, `OPENAI_API_KEY`, `RESEND_API_KEY`, `GOOGLE_PLACES_API_KEY`, `AWS_SECRET_ACCESS_KEY`) in `VITE_*` frontend variables.
+SAMADHAN selects its database repository automatically in `server/src/app.ts` based on the root `.env` Supabase settings:
+- **`local_sandbox` mode (`LocalJsonRepository` -> `server/.data/samadhan-store.json`)**: Activated whenever `SUPABASE_URL` or `SUPABASE_SERVICE_ROLE_KEY` is empty in root `.env` (and `NODE_ENV` is not `production`). Ideal for zero-config local development and testing without touching any remote database.
+- **`supabase` mode (`SupabasePostgresRepository`)**: Activated whenever root `.env` sets both `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` (plus `SUPABASE_ANON_KEY` for password login). When active, authentication runs against Supabase Auth rather than `local_sandbox` seed data.
+
+> **Security Note:** Never commit `.env` or `client/.env`, never expose credentials in logs or PRs, never modify production environment variables from local dev workflows, and never place secret backend keys (`SUPABASE_SERVICE_ROLE_KEY`, `OPENAI_API_KEY`, `RESEND_API_KEY`, `GOOGLE_PLACES_API_KEY`, `AWS_SECRET_ACCESS_KEY`) in `VITE_*` frontend variables.
 
 ### 3. Build Shared Types & Start Development Servers
 ```bash
@@ -57,7 +62,8 @@ npm run dev
 - Web Client: `http://localhost:5173`
 - Express API: `http://localhost:4000`
 
-### Sandbox Demonstration Accounts (Password: `Samadhan@2026`)
+### `local_sandbox` Demonstration Accounts (Password: `Samadhan@2026`)
+These seeded accounts exist **only** in `local_sandbox` mode (`server/src/db/seedData.ts`). They are **not** pre-provisioned in Supabase unless you create them separately:
 | Role | Email |
 | :--- | :--- |
 | Organization Admin | `orgadmin@apexpay.in` |

@@ -8,23 +8,36 @@ export interface RateLimitSubsystem {
   storeType: 'memory' | 'redis';
   apiLimiter: RequestHandler;
   authLimiter: RequestHandler;
+  osmDiscoveryLimiter: RequestHandler;
   close: () => Promise<void>;
 }
 
 /**
- * Builds API and Auth rate limiters backed either by a shared Redis store
+ * Builds API, Auth, and OSM discovery rate limiters backed either by a shared Redis store
  * (required for multi-instance production) or Express in-memory store (local dev/tests).
  */
 export function createRateLimitSubsystem(
   config: AppConfig,
   disableRateLimit = false,
 ): RateLimitSubsystem {
+  const osmWindowMs = config.osmRateLimitWindowMs ?? 60_000;
+  const osmMax = config.osmRateLimitMax ?? 12;
+
+  const osmKeyGenerator = (req: Parameters<RequestHandler>[0]) => {
+    const authReq = req as { user?: { organizationId?: string; id?: string } };
+    if (authReq.user?.organizationId && authReq.user?.id) {
+      return `org:${authReq.user.organizationId}:usr:${authReq.user.id}`;
+    }
+    return 'unauthenticated';
+  };
+
   if (disableRateLimit) {
     const noop: RequestHandler = (_req, _res, next) => next();
     return {
       storeType: 'memory',
       apiLimiter: noop,
       authLimiter: noop,
+      osmDiscoveryLimiter: noop,
       close: async () => {},
     };
   }
@@ -63,6 +76,10 @@ export function createRateLimitSubsystem(
       sendCommand: (...args: string[]) => client.sendCommand(args),
       prefix: 'samadhan:rl:auth:',
     });
+    const osmStore = new RedisStore({
+      sendCommand: (...args: string[]) => client.sendCommand(args),
+      prefix: 'samadhan:rl:osm:',
+    });
 
     return {
       storeType: 'redis',
@@ -81,6 +98,19 @@ export function createRateLimitSubsystem(
         legacyHeaders: false,
         store: authStore,
         message: { error: 'Too many authentication attempts. Please try again later.' },
+      }),
+      osmDiscoveryLimiter: rateLimit({
+        windowMs: osmWindowMs,
+        max: osmMax,
+        standardHeaders: true,
+        legacyHeaders: false,
+        store: osmStore,
+        keyGenerator: osmKeyGenerator,
+        message: {
+          error:
+            'Too many OpenStreetMap discovery requests. Please wait before querying Overpass API again.',
+          code: 'OSM_RATE_LIMITED',
+        },
       }),
       close: async () => {
         if (client.isOpen) {
@@ -105,6 +135,18 @@ export function createRateLimitSubsystem(
       standardHeaders: true,
       legacyHeaders: false,
       message: { error: 'Too many authentication attempts. Please try again later.' },
+    }),
+    osmDiscoveryLimiter: rateLimit({
+      windowMs: osmWindowMs,
+      max: osmMax,
+      standardHeaders: true,
+      legacyHeaders: false,
+      keyGenerator: osmKeyGenerator,
+      message: {
+        error:
+          'Too many OpenStreetMap discovery requests. Please wait before querying Overpass API again.',
+        code: 'OSM_RATE_LIMITED',
+      },
     }),
     close: async () => {},
   };

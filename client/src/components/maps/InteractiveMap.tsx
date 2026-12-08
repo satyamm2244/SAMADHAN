@@ -1,11 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import L from 'leaflet';
+import type { OsmMapBounds } from '@samadhan/shared';
 import {
   buildGoogleMapsDirectionsUrl,
   getGoogleMapsBrowserKey,
+  hasGoogleMapsAuthFailed,
+  isGoogleMapsEnabled,
   loadGoogleMapsApi,
+  subscribeGoogleMapsAuthFailure,
   type GoogleInfoWindowInstance,
   type GoogleMapInstance,
+  type GoogleMapsEventListener,
   type GoogleMapsNamespace,
   type GoogleMarkerInstance,
   type GooglePolylineInstance,
@@ -20,13 +25,18 @@ export interface MapMarkerItem {
   coordinatesVerified: boolean;
   badgeText?: string;
   isSelected?: boolean;
-  sourceType?: 'google_places' | 'crm';
+  sourceType?: 'google_places' | 'openstreetmap' | 'crm';
+}
+
+export interface MapViewportBounds extends OsmMapBounds {
+  center: { lat: number; lng: number };
 }
 
 interface InteractiveMapProps {
   markers: MapMarkerItem[];
   selectedId?: string | null;
   onSelectMarker?: (id: string) => void;
+  onBoundsChange?: (bounds: MapViewportBounds) => void;
   userGps?: { latitude: number; longitude: number } | null;
   heightClass?: string;
   drawPolyline?: boolean;
@@ -61,15 +71,22 @@ export function InteractiveMap({
   markers,
   selectedId,
   onSelectMarker,
+  onBoundsChange,
   userGps,
   heightClass = 'h-[420px] lg:h-[560px]',
   drawPolyline = false,
 }: InteractiveMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const onBoundsChangeRef = useRef(onBoundsChange);
+  onBoundsChangeRef.current = onBoundsChange;
+  const onSelectMarkerRef = useRef(onSelectMarker);
+  onSelectMarkerRef.current = onSelectMarker;
+  const lastBoundsKeyRef = useRef<string>('');
 
   // Google Maps refs
   const googleNsRef = useRef<GoogleMapsNamespace | null>(null);
   const googleMapRef = useRef<GoogleMapInstance | null>(null);
+  const googleIdleListenerRef = useRef<GoogleMapsEventListener | null>(null);
   const googleMarkersRef = useRef<GoogleMarkerInstance[]>([]);
   const googlePolyRef = useRef<GooglePolylineInstance | null>(null);
   const googleInfoRef = useRef<GoogleInfoWindowInstance | null>(null);
@@ -78,31 +95,86 @@ export function InteractiveMap({
   const leafletMapRef = useRef<L.Map | null>(null);
   const leafletGroupRef = useRef<L.LayerGroup | null>(null);
 
-  const browserKey = getGoogleMapsBrowserKey();
+  const googleEnabled = isGoogleMapsEnabled();
+  const browserKey = googleEnabled ? getGoogleMapsBrowserKey() : '';
+  const initialUseGoogle = Boolean(googleEnabled && browserKey && !hasGoogleMapsAuthFailed());
   const [providerMode, setProviderMode] = useState<'google_loading' | 'google' | 'leaflet'>(
-    browserKey ? 'google_loading' : 'leaflet',
+    initialUseGoogle ? 'google_loading' : 'leaflet',
   );
   const [googleLoadError, setGoogleLoadError] = useState<string | null>(null);
 
-  // 1. Initialize Google Maps (if configured) or Leaflet fallback
+  // 1. Initialize Google Maps (if explicitly enabled & configured) or Leaflet fallback,
+  //    and fall back cleanly to Leaflet if window.gm_authFailure fires asynchronously.
   useEffect(() => {
     let cancelled = false;
 
-    if (!browserKey) {
+    const cleanupGoogleMapResources = () => {
+      googleIdleListenerRef.current?.remove();
+      googleIdleListenerRef.current = null;
+      for (const m of googleMarkersRef.current) m.setMap(null);
+      googleMarkersRef.current = [];
+      if (googlePolyRef.current) {
+        googlePolyRef.current.setMap(null);
+        googlePolyRef.current = null;
+      }
+      if (googleInfoRef.current) {
+        googleInfoRef.current.close();
+        googleInfoRef.current = null;
+      }
+      googleMapRef.current = null;
+      googleNsRef.current = null;
+    };
+
+    const switchToLeafletOnAuthFailure = (reason?: string) => {
+      if (cancelled) return;
+      cleanupGoogleMapResources();
+      lastBoundsKeyRef.current = '';
+      if (containerRef.current && !leafletMapRef.current) {
+        containerRef.current.innerHTML = '';
+      }
+      setGoogleLoadError(
+        reason ||
+          'Google Maps authentication or billing failed; switched to OpenStreetMap fallback.',
+      );
       setProviderMode('leaflet');
-      return;
+    };
+
+    const unsubscribeAuth = subscribeGoogleMapsAuthFailure(() => {
+      switchToLeafletOnAuthFailure(
+        'Google Maps authentication/billing failed (gm_authFailure); switched to OpenStreetMap fallback.',
+      );
+    });
+
+    if (!googleEnabled || !browserKey || hasGoogleMapsAuthFailed()) {
+      if (hasGoogleMapsAuthFailed() && googleEnabled && browserKey) {
+        setGoogleLoadError(
+          'Google Maps authentication/billing failed; using OpenStreetMap fallback.',
+        );
+      }
+      setProviderMode('leaflet');
+      return () => {
+        cancelled = true;
+        unsubscribeAuth();
+        cleanupGoogleMapResources();
+      };
     }
 
     setProviderMode('google_loading');
     loadGoogleMapsApi(browserKey)
       .then((gmaps) => {
-        if (cancelled || !containerRef.current) return;
+        if (cancelled || !containerRef.current || hasGoogleMapsAuthFailed()) {
+          if (hasGoogleMapsAuthFailed()) {
+            switchToLeafletOnAuthFailure();
+          }
+          return;
+        }
         // Tear down Leaflet if it had been mounted earlier
         if (leafletMapRef.current) {
           leafletMapRef.current.remove();
           leafletMapRef.current = null;
           leafletGroupRef.current = null;
         }
+        cleanupGoogleMapResources();
         googleNsRef.current = gmaps;
         googleMapRef.current = new gmaps.Map(containerRef.current, {
           center: { lat: 12.9716, lng: 77.5946 },
@@ -112,21 +184,43 @@ export function InteractiveMap({
           fullscreenControl: true,
           styles: GOOGLE_EDITORIAL_STYLE,
         });
+        googleIdleListenerRef.current =
+          googleMapRef.current.addListener?.('idle', () => {
+            const gmap = googleMapRef.current;
+            const b = gmap?.getBounds?.();
+            const c = gmap?.getCenter?.();
+            if (b && c) {
+              const sw = b.getSouthWest();
+              const ne = b.getNorthEast();
+              const nextBounds: MapViewportBounds = {
+                south: sw.lat(),
+                west: sw.lng(),
+                north: ne.lat(),
+                east: ne.lng(),
+                center: { lat: c.lat(), lng: c.lng() },
+              };
+              const key = `${nextBounds.south.toFixed(5)},${nextBounds.west.toFixed(5)},${nextBounds.north.toFixed(5)},${nextBounds.east.toFixed(5)}`;
+              if (key === lastBoundsKeyRef.current) return;
+              lastBoundsKeyRef.current = key;
+              onBoundsChangeRef.current?.(nextBounds);
+            }
+          }) ?? null;
         setGoogleLoadError(null);
         setProviderMode('google');
       })
       .catch((err) => {
         if (cancelled) return;
-        setGoogleLoadError(
+        switchToLeafletOnAuthFailure(
           err instanceof Error ? err.message : 'Google Maps failed to load; using OpenStreetMap fallback.',
         );
-        setProviderMode('leaflet');
       });
 
     return () => {
       cancelled = true;
+      unsubscribeAuth();
+      cleanupGoogleMapResources();
     };
-  }, [browserKey]);
+  }, [googleEnabled, browserKey]);
 
   // 2. Initialize Leaflet fallback only when providerMode === 'leaflet'
   useEffect(() => {
@@ -147,7 +241,28 @@ export function InteractiveMap({
     leafletMapRef.current = map;
     leafletGroupRef.current = group;
 
+    const emitLeafletBounds = () => {
+      if (typeof map.getBounds !== 'function' || typeof map.getCenter !== 'function') return;
+      const b = map.getBounds();
+      const c = map.getCenter();
+      const nextBounds: MapViewportBounds = {
+        south: b.getSouth(),
+        west: b.getWest(),
+        north: b.getNorth(),
+        east: b.getEast(),
+        center: { lat: c.lat, lng: c.lng },
+      };
+      const key = `${nextBounds.south.toFixed(5)},${nextBounds.west.toFixed(5)},${nextBounds.north.toFixed(5)},${nextBounds.east.toFixed(5)}`;
+      if (key === lastBoundsKeyRef.current) return;
+      lastBoundsKeyRef.current = key;
+      onBoundsChangeRef.current?.(nextBounds);
+    };
+
+    map.on('moveend', emitLeafletBounds);
+    emitLeafletBounds();
+
     return () => {
+      map.off('moveend', emitLeafletBounds);
       map.remove();
       leafletMapRef.current = null;
       leafletGroupRef.current = null;
@@ -229,7 +344,7 @@ export function InteractiveMap({
         if (googleInfoRef.current) googleInfoRef.current.close();
         googleInfoRef.current = infoWindow;
         infoWindow.open({ anchor: marker, map });
-        onSelectMarker?.(item.id);
+        onSelectMarkerRef.current?.(item.id);
       });
 
       googleMarkersRef.current.push(marker);
@@ -276,7 +391,7 @@ export function InteractiveMap({
     } else if (totalPoints > 1) {
       map.fitBounds(bounds, 48);
     }
-  }, [providerMode, markers, selectedId, onSelectMarker, userGps, drawPolyline]);
+  }, [providerMode, markers, selectedId, userGps, drawPolyline]);
 
   // 4. Render markers onto Leaflet fallback
   useEffect(() => {
@@ -302,20 +417,21 @@ export function InteractiveMap({
       const pos: L.LatLngExpression = [item.latitude!, item.longitude!];
       latLngs.push(pos);
       const isSelected = item.id === selectedId || item.isSelected;
-      const badge = item.badgeText || '';
+      const isOsmPreview = item.sourceType === 'openstreetmap';
+      const badge = item.badgeText || (isOsmPreview ? 'OSM' : '');
 
       const icon = L.divIcon({
         className: 'samadhan-map-pin',
         html: `<div style="
           display:flex;align-items:center;justify-content:center;
-          width:${isSelected ? '36px' : '28px'};
-          height:${isSelected ? '36px' : '28px'};
+          width:${isSelected ? '36px' : isOsmPreview ? '30px' : '28px'};
+          height:${isSelected ? '36px' : isOsmPreview ? '30px' : '28px'};
           border-radius:9999px;
-          background:${isSelected ? '#01472e' : '#fefae0'};
+          background:${isSelected ? '#01472e' : isOsmPreview ? '#e9edc9' : '#fefae0'};
           color:${isSelected ? '#fefae0' : '#01472e'};
-          border:2.5px solid #01472e;
+          border:${isOsmPreview ? '2px dashed #01472e' : '2.5px solid #01472e'};
           font-weight:700;
-          font-size:11px;
+          font-size:${isOsmPreview ? '9px' : '11px'};
           box-shadow:0 8px 18px rgba(1,71,46,0.28);
           cursor:pointer;
         ">${escapeHtml(badge || '•')}</div>`,
@@ -329,7 +445,7 @@ export function InteractiveMap({
         { direction: 'top', offset: [0, -10] },
       );
       marker.on('click', () => {
-        onSelectMarker?.(item.id);
+        onSelectMarkerRef.current?.(item.id);
       });
       marker.addTo(group);
     }
@@ -367,12 +483,15 @@ export function InteractiveMap({
       const bounds = L.latLngBounds(latLngs);
       map.fitBounds(bounds, { padding: [36, 36], maxZoom: 15 });
     }
-  }, [providerMode, markers, selectedId, onSelectMarker, userGps, drawPolyline]);
+  }, [providerMode, markers, selectedId, userGps, drawPolyline]);
 
   const googleOmittedOnFallback =
     providerMode === 'leaflet'
       ? markers.filter((m) => m.sourceType === 'google_places' && m.coordinatesVerified).length
       : 0;
+  const osmPreviewCount = markers.filter(
+    (m) => m.sourceType === 'openstreetmap' && m.coordinatesVerified,
+  ).length;
   const unverifiedCount = markers.filter((m) => !m.coordinatesVerified).length;
   const pinnedCount = Math.max(0, markers.length - unverifiedCount - googleOmittedOnFallback);
 
@@ -392,6 +511,7 @@ export function InteractiveMap({
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#01472e]/10 bg-[#fefae0]/95 px-4 py-2 text-[11px] text-[#01472e]/80">
         <span>
           Pinned {pinnedCount} verified location(s)
+          {osmPreviewCount > 0 ? ` (${osmPreviewCount} OSM preview)` : ''}
           {unverifiedCount > 0 ? ` · ${unverifiedCount} omitted (unverified coordinates)` : ''}
         </span>
         <span className="font-semibold uppercase tracking-[0.1em]">
@@ -400,6 +520,7 @@ export function InteractiveMap({
             : providerMode === 'google_loading'
               ? 'Loading Google Maps...'
               : 'Map: OpenStreetMap'}
+          {osmPreviewCount > 0 ? ' · Data: © OpenStreetMap contributors (ODbL)' : ''}
           {' · '}
           {userGps ? 'Live GPS Active' : 'GPS Inactive'}
         </span>

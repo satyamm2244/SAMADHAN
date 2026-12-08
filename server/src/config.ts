@@ -21,7 +21,17 @@ export interface AppConfig {
   supabaseServiceRoleKey: string;
   openaiApiKey: string;
   openaiModel: string;
+  enableGooglePlaces?: boolean;
   googlePlacesApiKey: string;
+  enableOsmDiscovery?: boolean;
+  overpassApiUrl?: string;
+  overpassFallbackUrl?: string;
+  nominatimApiUrl?: string;
+  osmUserAgent?: string;
+  osmMaxRadiusKm?: number;
+  osmCacheTtlMs?: number;
+  osmRateLimitWindowMs?: number;
+  osmRateLimitMax?: number;
   licensedDirectoryApiKey: string;
   licensedDirectoryBaseUrl: string;
   emailProvider: 'resend' | 'ses' | 'none';
@@ -31,6 +41,7 @@ export interface AppConfig {
   awsRegion: string;
   awsAccessKeyId: string;
   awsSecretAccessKey: string;
+  enableGoogleMaps?: boolean;
   googleMapsApiKey: string;
   mapboxAccessToken: string;
   routesOptimizationProvider: string;
@@ -115,7 +126,18 @@ export function loadConfig(): AppConfig {
     supabaseServiceRoleKey: process.env.SUPABASE_SERVICE_ROLE_KEY || '',
     openaiApiKey: process.env.OPENAI_API_KEY || '',
     openaiModel: process.env.OPENAI_MODEL || 'gpt-4o-mini',
+    enableGooglePlaces: process.env.ENABLE_GOOGLE_PLACES === 'true',
     googlePlacesApiKey: process.env.GOOGLE_PLACES_API_KEY || '',
+    enableOsmDiscovery: process.env.ENABLE_OSM_DISCOVERY !== 'false',
+    overpassApiUrl:
+      (process.env.OVERPASS_API_URL || 'https://overpass-api.de/api/interpreter').trim(),
+    overpassFallbackUrl: (process.env.OVERPASS_FALLBACK_URL || '').trim(),
+    nominatimApiUrl: (process.env.NOMINATIM_API_URL || '').trim(),
+    osmUserAgent: (process.env.OSM_USER_AGENT || 'SAMADHAN-Discovery/1.0 (+https://samadhan.local)').trim(),
+    osmMaxRadiusKm: Number(process.env.OSM_MAX_RADIUS_KM || 15),
+    osmCacheTtlMs: Number(process.env.OSM_CACHE_TTL_MS || 15 * 60 * 1000),
+    osmRateLimitWindowMs: Number(process.env.OSM_RATE_LIMIT_WINDOW_MS || 60_000),
+    osmRateLimitMax: Number(process.env.OSM_RATE_LIMIT_MAX || 12),
     licensedDirectoryApiKey: process.env.LICENSED_DIRECTORY_API_KEY || '',
     licensedDirectoryBaseUrl: process.env.LICENSED_DIRECTORY_BASE_URL || '',
     emailProvider,
@@ -125,16 +147,34 @@ export function loadConfig(): AppConfig {
     awsRegion: process.env.AWS_REGION || '',
     awsAccessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
     awsSecretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
+    enableGoogleMaps: process.env.VITE_ENABLE_GOOGLE_MAPS === 'true',
     googleMapsApiKey: process.env.VITE_GOOGLE_MAPS_API_KEY || '',
     mapboxAccessToken: process.env.VITE_MAPBOX_ACCESS_TOKEN || '',
     routesOptimizationProvider: process.env.ROUTES_OPTIMIZATION_PROVIDER || 'none',
   };
 }
 
+function isValidGooglePlacesApiKey(key: string): boolean {
+  const trimmed = (key || '').trim();
+  if (trimmed.length < 10) return false;
+  const lower = trimmed.toLowerCase();
+  if (
+    lower.includes('placeholder') ||
+    lower.includes('replace-with') ||
+    lower.includes('your_') ||
+    lower.includes('your-')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function getIntegrationStatus(cfg: AppConfig): IntegrationStatus {
   const supabaseConfigured = Boolean(cfg.supabaseUrl && cfg.supabaseServiceRoleKey);
   const openaiConfigured = Boolean(cfg.openaiApiKey);
-  const googlePlacesConfigured = Boolean(cfg.googlePlacesApiKey);
+  const googlePlacesConfigured =
+    Boolean(cfg.enableGooglePlaces) && isValidGooglePlacesApiKey(cfg.googlePlacesApiKey);
+  const osmDiscoveryConfigured = cfg.enableOsmDiscovery !== false;
   const licensedDirectoryConfigured = Boolean(
     cfg.licensedDirectoryApiKey && cfg.licensedDirectoryBaseUrl,
   );
@@ -144,6 +184,7 @@ export function getIntegrationStatus(cfg: AppConfig): IntegrationStatus {
       Boolean(cfg.awsRegion && cfg.awsAccessKeyId && cfg.awsSecretAccessKey && cfg.emailFromAddress));
 
   const activeAdapters: string[] = ['Manual / Field Verification'];
+  if (osmDiscoveryConfigured) activeAdapters.push('OpenStreetMap (Overpass API)');
   if (googlePlacesConfigured) activeAdapters.push('Google Places API');
   if (licensedDirectoryConfigured) activeAdapters.push('Licensed Commercial Directory');
 
@@ -162,20 +203,23 @@ export function getIntegrationStatus(cfg: AppConfig): IntegrationStatus {
     },
     discovery: {
       googlePlacesConfigured,
+      osmDiscoveryConfigured,
+      osmAttribution: '© OpenStreetMap contributors (ODbL-1.0)',
       licensedDirectoryConfigured,
       activeAdapters,
       coverageNote:
-        'Discovery reflects indexed records from configured licensed providers and verified field submissions. No single directory indexes every business in existence.',
+        'Discovery reflects indexed records from configured providers and verified field submissions. Community and directory sources are non-exhaustive.',
     },
     maps: {
-      googleMapsConfigured: Boolean(cfg.googleMapsApiKey),
+      googleMapsConfigured: Boolean(cfg.enableGoogleMaps && cfg.googleMapsApiKey),
       mapboxConfigured: Boolean(cfg.mapboxAccessToken),
       routeOptimizationAvailable: cfg.routesOptimizationProvider !== 'none',
-      defaultMapProvider: cfg.googleMapsApiKey
-        ? 'Google Maps'
-        : cfg.mapboxAccessToken
-          ? 'Mapbox'
-          : 'OpenStreetMap (Leaflet)',
+      defaultMapProvider:
+        cfg.enableGoogleMaps && cfg.googleMapsApiKey
+          ? 'Google Maps'
+          : cfg.mapboxAccessToken
+            ? 'Mapbox'
+            : 'OpenStreetMap (Leaflet)',
     },
     email: {
       configured: emailConfigured,

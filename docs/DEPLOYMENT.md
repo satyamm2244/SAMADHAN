@@ -62,7 +62,10 @@ Apply all migrations in `supabase/migrations/` in exact numerical order via the 
   - `SUPABASE_SERVICE_ROLE_KEY=<supabase-service-role-key>` *(backend only)*
   - `REDIS_URL=rediss://...` *(or `ALLOW_IN_MEMORY_RATE_LIMIT=true` for single-instance staging only)*
 - **Optional External Provider Variables (Backend Only):**
-  - `GOOGLE_PLACES_API_KEY` — Enables live Google Places display-only discovery (Text Search, Nearby Search, Place Details). Restricted Places data is never copied into CRM tables.
+  - `ENABLE_OSM_DISCOVERY=true` — Enables OpenStreetMap Overpass API display-only discovery previews (`ODbL-1.0`, zero Google Cloud billing required).
+  - `OVERPASS_API_URL` — Primary Overpass API interpreter URL (default `https://overpass-api.de/api/interpreter`; for production workloads, configure a dedicated/self-hosted or SLA-backed Overpass endpoint).
+  - `OVERPASS_FALLBACK_URL` — Optional secondary Overpass interpreter URL used for at most one fallback attempt if the primary endpoint experiences transient failures, capacity limits, or timeouts.
+  - `ENABLE_GOOGLE_PLACES=false` & `GOOGLE_PLACES_API_KEY` — Google Places remains disabled by default; requires `ENABLE_GOOGLE_PLACES=true` and an active Google Cloud Billing account with `GOOGLE_PLACES_API_KEY` to activate live Google Places display-only discovery. Restricted Places data is never copied into CRM tables.
   - `LICENSED_DIRECTORY_BASE_URL` & `LICENSED_DIRECTORY_API_KEY` — Partner commercial directory feed (required if persistent automated directory indexing in AI Business Radar is desired).
   - `OPENAI_API_KEY` & `OPENAI_MODEL` — AI-assisted email copy generation.
   - `EMAIL_PROVIDER=none` *(keep `none` in staging unless authorized outbound test domain is configured)*, `EMAIL_FROM_ADDRESS`, `RESEND_API_KEY`.
@@ -80,13 +83,15 @@ Apply all migrations in `supabase/migrations/` in exact numerical order via the 
   - `VITE_API_URL=https://your-staging-api.onrender.com/api`
   - `VITE_SUPABASE_URL=https://<project-ref>.supabase.co`
   - `VITE_SUPABASE_ANON_KEY=<supabase-anon-key>`
-  - Optional: `VITE_GOOGLE_MAPS_API_KEY` or `VITE_MAPBOX_ACCESS_TOKEN`
+  - Optional: `VITE_ENABLE_GOOGLE_MAPS=false` (default `false`; set to `true` only when billing is enabled on `VITE_GOOGLE_MAPS_API_KEY`), `VITE_GOOGLE_MAPS_API_KEY`, or `VITE_MAPBOX_ACCESS_TOKEN`
 
 > **Secret Exposure Checklist:** Never place `SUPABASE_SERVICE_ROLE_KEY`, `JWT_SECRET`, `REDIS_URL`, `OPENAI_API_KEY`, `GOOGLE_PLACES_API_KEY`, or `RESEND_API_KEY` in `VITE_*` variables or client code.
 
 ---
 
 ## 6. Google Cloud API Key & Billing Security Checklist
+- **Opt-In Flags & Default Behavior:** Both `ENABLE_GOOGLE_PLACES` (backend) and `VITE_ENABLE_GOOGLE_MAPS` (frontend) default to `false`. Leave both `false` when operating without Google Cloud billing; SAMADHAN will use OpenStreetMap + Leaflet (`InteractiveMap`) automatically and fall back to Leaflet if `window.gm_authFailure` occurs at runtime.
+- **Billing Requirement (Only When Explicitly Enabled):** Enabling `VITE_ENABLE_GOOGLE_MAPS=true` or `ENABLE_GOOGLE_PLACES=true` requires an active Google Cloud Billing account on the corresponding Google Cloud project.
 - **Browser Key (`VITE_GOOGLE_MAPS_API_KEY`):**
   - Application restriction: **HTTP referrers (websites)** — restrict strictly to production domain(s) (e.g., `https://app.yourdomain.com/*`) and remove `localhost` before production launch.
   - API restriction: **Maps JavaScript API** only (never enable Places API (New) on the browser key).

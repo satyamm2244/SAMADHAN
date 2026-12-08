@@ -355,6 +355,43 @@ export interface UnsubscribeRecord {
   unsubscribedAt: string;
 }
 
+export interface OsmMapBounds {
+  south: number;
+  west: number;
+  north: number;
+  east: number;
+}
+
+export type OsmElementType = 'node' | 'way' | 'relation';
+
+export interface OsmDiscoveryCandidate {
+  osmType: OsmElementType;
+  osmId: number;
+  osmIdentifier: string;
+  name: string;
+  category: string;
+  osmTags: Record<string, string>;
+  address: string;
+  locality: string;
+  city: string;
+  state: string;
+  country: string;
+  postalCode?: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  coordinatesVerified: boolean;
+  phone?: string | null;
+  email?: string | null;
+  website?: string | null;
+  sourceReferenceUrl: string;
+  attribution: string;
+  license: 'ODbL-1.0';
+  displayOnly: true;
+  alreadyInCrm?: boolean;
+  existingBusinessId?: string | null;
+  duplicateReason?: string | null;
+}
+
 export interface IntegrationStatus {
   database: {
     mode: 'supabase' | 'local_sandbox';
@@ -368,6 +405,8 @@ export interface IntegrationStatus {
   };
   discovery: {
     googlePlacesConfigured: boolean;
+    osmDiscoveryConfigured?: boolean;
+    osmAttribution?: string;
     licensedDirectoryConfigured: boolean;
     activeAdapters: string[];
     coverageNote: string;
