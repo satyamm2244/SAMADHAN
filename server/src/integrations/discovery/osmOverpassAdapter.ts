@@ -17,7 +17,7 @@ export const OSM_LICENSE = 'ODbL-1.0' as const;
 export const OSM_COVERAGE_DISCLOSURE =
   'OpenStreetMap data is community-contributed and may be incomplete or out of date in some areas. Absence from OSM results does not mean no businesses exist here.';
 
-const DEFAULT_OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
+export const DEFAULT_OVERPASS_URL = 'https://overpass-api.de/api/interpreter';
 const DEFAULT_USER_AGENT = 'SAMADHAN-Discovery/1.0 (+https://samadhan.local)';
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_CACHE_TTL_MS = 15 * 60 * 1000;
@@ -142,14 +142,290 @@ interface CachedOsmEntry {
   queryAreaDescription: string;
 }
 
+interface OsmErrorDiagnostics {
+  category: string;
+  causeCode?: string;
+  errno?: number | string;
+  syscall?: string;
+  httpStatus?: number;
+  sanitizedMessage?: string;
+}
+
 class OsmUpstreamError extends Error {
+  public readonly diagnostics: OsmErrorDiagnostics;
+
   constructor(
     public readonly code: string,
     message: string,
     public readonly retryable = true,
+    diagnostics: Partial<OsmErrorDiagnostics> = {},
   ) {
     super(message);
+    this.diagnostics = {
+      category: diagnostics.category || code.toLowerCase(),
+      ...(diagnostics.causeCode ? { causeCode: diagnostics.causeCode } : {}),
+      ...(diagnostics.errno !== undefined ? { errno: diagnostics.errno } : {}),
+      ...(diagnostics.syscall ? { syscall: diagnostics.syscall } : {}),
+      ...(diagnostics.httpStatus !== undefined ? { httpStatus: diagnostics.httpStatus } : {}),
+      ...(diagnostics.sanitizedMessage
+        ? { sanitizedMessage: sanitizeErrorText(diagnostics.sanitizedMessage) }
+        : {}),
+    };
   }
+}
+
+function sanitizeErrorText(raw: string): string {
+  return raw
+    .replace(/https?:\/\/[^\s'")\]]+/gi, '[redacted-url]')
+    .replace(/\b(Bearer|Basic)\s+[^\s]+/gi, '$1 [redacted]')
+    .replace(
+      /\b(token|api_?key|secret|password|key|authorization|x-api-key|cookie)\s*[:=]\s*[^&\s,;]+/gi,
+      '$1=[redacted]',
+    )
+    .replace(/\[out:json\][\s\S]*/i, '[redacted-query]')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 240);
+}
+
+interface ExtractedCauseDetails {
+  code?: string;
+  errno?: number | string;
+  syscall?: string;
+  message?: string;
+}
+
+function extractErrorCauseDetails(err: unknown): ExtractedCauseDetails {
+  if (!err || typeof err !== 'object') {
+    return typeof err === 'string' ? { message: err } : {};
+  }
+
+  const visited = new Set<unknown>();
+  const queue: unknown[] = [err];
+  let code: string | undefined;
+  let errno: number | string | undefined;
+  let syscall: string | undefined;
+  const messages: string[] = [];
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || typeof current !== 'object' || visited.has(current)) continue;
+    visited.add(current);
+
+    const record = current as {
+      code?: unknown;
+      errno?: unknown;
+      syscall?: unknown;
+      message?: unknown;
+      cause?: unknown;
+      errors?: unknown;
+    };
+
+    if (!code && typeof record.code === 'string' && record.code.trim()) {
+      code = record.code.trim();
+    }
+    if (
+      errno === undefined &&
+      (typeof record.errno === 'number' || (typeof record.errno === 'string' && record.errno.trim()))
+    ) {
+      errno = record.errno;
+    }
+    if (!syscall && typeof record.syscall === 'string' && record.syscall.trim()) {
+      syscall = record.syscall.trim();
+    }
+    if (typeof record.message === 'string' && record.message.trim()) {
+      messages.push(record.message.trim());
+    }
+
+    if (record.cause) {
+      queue.push(record.cause);
+    }
+    if (Array.isArray(record.errors)) {
+      for (const nested of record.errors) {
+        queue.push(nested);
+      }
+    }
+  }
+
+  return {
+    code,
+    errno,
+    syscall,
+    message: messages.length > 0 ? messages.join(' | ') : undefined,
+  };
+}
+
+function classifyFetchError(
+  err: unknown,
+  timeoutMs: number,
+  httpStatus?: number,
+): OsmUpstreamError {
+  const details = extractErrorCauseDetails(err);
+  const causeCode = details.code?.toUpperCase();
+  const isAbortOrTimeout =
+    (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+    causeCode === 'ABORT_ERR';
+
+  if (
+    isAbortOrTimeout ||
+    causeCode === 'UND_ERR_CONNECT_TIMEOUT' ||
+    causeCode === 'UND_ERR_BODY_TIMEOUT' ||
+    causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+    causeCode === 'ETIMEDOUT'
+  ) {
+    const isConnectTimeout =
+      causeCode === 'UND_ERR_CONNECT_TIMEOUT' ||
+      causeCode === 'UND_ERR_HEADERS_TIMEOUT' ||
+      causeCode === 'ETIMEDOUT';
+    const isBodyTimeout = causeCode === 'UND_ERR_BODY_TIMEOUT';
+    return new OsmUpstreamError(
+      'OSM_TIMEOUT',
+      isBodyTimeout
+        ? 'Overpass API response stream timed out before completing. Try narrowing your radius or zooming in.'
+        : isConnectTimeout
+          ? 'Overpass API connection timed out. Try narrowing your radius or zooming in.'
+          : `Overpass API request timed out after ${Math.round(timeoutMs / 1000)}s. Try narrowing your radius or zooming in.`,
+      true,
+      {
+        category: isBodyTimeout
+          ? 'body_timeout'
+          : isConnectTimeout
+            ? 'connect_timeout'
+            : 'request_timeout',
+        causeCode: details.code,
+        errno: details.errno,
+        syscall: details.syscall,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        sanitizedMessage: details.message,
+      },
+    );
+  }
+
+  if (causeCode === 'ENOTFOUND' || causeCode === 'EAI_AGAIN') {
+    return new OsmUpstreamError(
+      'OSM_DNS_ERROR',
+      'Overpass upstream DNS lookup failed. Wait a moment before retrying.',
+      true,
+      {
+        category: 'dns_error',
+        causeCode: details.code,
+        errno: details.errno,
+        syscall: details.syscall,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        sanitizedMessage: details.message,
+      },
+    );
+  }
+
+  if (causeCode === 'ENETUNREACH' || causeCode === 'EHOSTUNREACH') {
+    return new OsmUpstreamError(
+      'OSM_NETWORK_UNREACHABLE',
+      'Overpass upstream network is unreachable from this server. Try again shortly or configure OVERPASS_FALLBACK_URL.',
+      true,
+      {
+        category: 'network_unreachable',
+        causeCode: details.code,
+        errno: details.errno,
+        syscall: details.syscall,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        sanitizedMessage: details.message,
+      },
+    );
+  }
+
+  if (
+    causeCode === 'ECONNRESET' ||
+    causeCode === 'ECONNREFUSED' ||
+    causeCode === 'EPIPE' ||
+    causeCode === 'UND_ERR_SOCKET'
+  ) {
+    return new OsmUpstreamError(
+      'OSM_CONNECTION_FAILED',
+      'Overpass upstream connection failed or was reset. Wait a moment before retrying.',
+      true,
+      {
+        category: 'connection_failed',
+        causeCode: details.code,
+        errno: details.errno,
+        syscall: details.syscall,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        sanitizedMessage: details.message,
+      },
+    );
+  }
+
+  const isTlsError =
+    Boolean(
+      causeCode &&
+        (causeCode.startsWith('ERR_TLS_') ||
+          causeCode.startsWith('ERR_SSL_') ||
+          causeCode.startsWith('ERR_CERT_') ||
+          causeCode === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+          causeCode === 'CERT_HAS_EXPIRED' ||
+          causeCode === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
+          causeCode === 'SELF_SIGNED_CERT_IN_CHAIN'),
+    ) || Boolean(details.message && /\b(tls|ssl|certificate|altnames?|self[- ]signed)\b/i.test(details.message));
+
+  if (isTlsError) {
+    return new OsmUpstreamError(
+      'OSM_TLS_ERROR',
+      'Overpass upstream TLS verification failed. Check upstream endpoint configuration.',
+      true,
+      {
+        category: 'tls_error',
+        causeCode: details.code,
+        errno: details.errno,
+        syscall: details.syscall,
+        ...(httpStatus !== undefined ? { httpStatus } : {}),
+        sanitizedMessage: details.message,
+      },
+    );
+  }
+
+  return new OsmUpstreamError(
+    'OSM_UPSTREAM_ERROR',
+    httpStatus !== undefined
+      ? `Overpass upstream response stream failed (HTTP ${httpStatus}). Wait a moment before retrying.`
+      : 'Overpass upstream network request failed. Wait a moment before retrying.',
+    true,
+    {
+      category: httpStatus !== undefined ? 'response_stream_error' : 'network_error',
+      causeCode: details.code,
+      errno: details.errno,
+      syscall: details.syscall,
+      ...(httpStatus !== undefined ? { httpStatus } : {}),
+      sanitizedMessage: details.message,
+    },
+  );
+}
+
+function logOverpassEndpointFailure(
+  endpointUrl: string,
+  err: unknown,
+  fallbackAttempted: boolean,
+  attempt: 'primary' | 'fallback',
+): void {
+  const endpointHost = getEndpointHostname(endpointUrl);
+  const upstreamErr =
+    err instanceof OsmUpstreamError
+      ? err
+      : new OsmUpstreamError('OSM_UPSTREAM_ERROR', 'Unexpected Overpass failure', true, {
+          category: 'unexpected_error',
+          sanitizedMessage: err instanceof Error ? err.message : String(err),
+        });
+
+  console.error('[SAMADHAN OSM Overpass Error]', {
+    endpointHost,
+    attempt,
+    errorCategory: upstreamErr.diagnostics.category,
+    errorCode: upstreamErr.code,
+    causeCode: upstreamErr.diagnostics.causeCode ?? null,
+    errno: upstreamErr.diagnostics.errno ?? null,
+    syscall: upstreamErr.diagnostics.syscall ?? null,
+    httpStatus: upstreamErr.diagnostics.httpStatus ?? null,
+    fallbackAttempted,
+    detail: upstreamErr.diagnostics.sanitizedMessage ?? sanitizeErrorText(upstreamErr.message),
+  });
 }
 
 export function radiusToBoundingBox(
@@ -191,9 +467,41 @@ function isCapacityText(text: string): boolean {
 function isValidHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
   } catch {
     return false;
+  }
+}
+
+/**
+ * Strips whitespace and accidental matching surrounding quotes, then validates HTTP(S) URL format.
+ */
+export function normalizeAndValidateOverpassUrl(
+  raw: string | undefined,
+  defaultValue: string,
+  envName: string,
+): string {
+  let cleaned = (raw ?? '').trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'"))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned) return defaultValue;
+  if (!isValidHttpUrl(cleaned)) {
+    throw new Error(
+      `Invalid ${envName}: must be a valid http:// or https:// URL without malformed syntax.`,
+    );
+  }
+  return cleaned;
+}
+
+function getEndpointHostname(endpointUrl: string): string {
+  try {
+    return new URL(endpointUrl).hostname || 'unknown-host';
+  } catch {
+    return 'invalid-url';
   }
 }
 
@@ -306,12 +614,18 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
 
   constructor(options: OsmOverpassAdapterOptions = {}) {
     this.enabled = options.enabled ?? true;
-    this.overpassApiUrl = (options.overpassApiUrl || DEFAULT_OVERPASS_URL).trim();
-    const rawFallback = (options.overpassFallbackUrl || '').trim();
+    this.overpassApiUrl = normalizeAndValidateOverpassUrl(
+      options.overpassApiUrl,
+      DEFAULT_OVERPASS_URL,
+      'OVERPASS_API_URL',
+    );
+    const validatedFallback = normalizeAndValidateOverpassUrl(
+      options.overpassFallbackUrl,
+      '',
+      'OVERPASS_FALLBACK_URL',
+    );
     this.overpassFallbackUrl =
-      rawFallback && isValidHttpUrl(rawFallback) && rawFallback !== this.overpassApiUrl
-        ? rawFallback
-        : '';
+      validatedFallback && validatedFallback !== this.overpassApiUrl ? validatedFallback : '';
     this.nominatimApiUrl = (options.nominatimApiUrl || '').trim();
     this.userAgent = (options.userAgent || DEFAULT_USER_AGENT).trim();
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -591,21 +905,9 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
         body: new URLSearchParams({ data: overpassQl }).toString(),
       });
     } catch (err) {
-      const isTimeout =
-        err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      if (isTimeout) {
-        throw new OsmUpstreamError(
-          'OSM_TIMEOUT',
-          `Overpass API request timed out after ${Math.round(this.timeoutMs / 1000)}s. Try narrowing your radius or zooming in.`,
-        );
-      }
-      throw new OsmUpstreamError(
-        'OSM_UPSTREAM_ERROR',
-        `Overpass network error: ${err instanceof Error ? err.message : 'Request failed'}.`,
-      );
+      throw classifyFetchError(err, this.timeoutMs);
     }
 
-    const rawText = await response.text();
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
 
     if (response.status === 429) {
@@ -615,6 +917,8 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
         retryAfter
           ? `Overpass API rate limit reached (HTTP 429). Wait ${retryAfter}s before retrying.`
           : 'Overpass API rate limit reached (HTTP 429). Wait briefly before retrying.',
+        true,
+        { category: 'rate_limited', httpStatus: 429 },
       );
     }
 
@@ -622,7 +926,22 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       throw new OsmUpstreamError(
         'OSM_TIMEOUT',
         'Overpass API server timed out (HTTP 504). Try narrowing your radius or zooming in.',
+        true,
+        { category: 'gateway_timeout', httpStatus: 504 },
       );
+    }
+
+    const isPermanentClientError = response.status >= 400 && response.status < 500;
+    let rawText = '';
+    try {
+      rawText = await response.text();
+    } catch (err) {
+      if (isPermanentClientError) {
+        // Preserve non-retryable 4xx classification even if reading its error body fails
+        rawText = '';
+      } else {
+        throw classifyFetchError(err, this.timeoutMs, response.status);
+      }
     }
 
     if (response.status === 502 || response.status === 503) {
@@ -632,38 +951,67 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       throw new OsmUpstreamError(
         'OSM_OVERPASS_BUSY',
         `Overpass API is temporarily busy (HTTP ${response.status}). ${busyDetail} Wait a moment before retrying or configure OVERPASS_FALLBACK_URL.`,
+        true,
+        { category: 'upstream_busy', httpStatus: response.status },
       );
     }
 
     if (!response.ok) {
       const extracted = contentType.includes('html') ? extractHtmlErrorMessage(rawText) : null;
-      const isPermanentClientError = response.status >= 400 && response.status < 500;
+      const sanitizedExtracted = extracted ? sanitizeErrorText(extracted) : null;
       throw new OsmUpstreamError(
         isPermanentClientError ? 'OSM_CLIENT_ERROR' : 'OSM_UPSTREAM_ERROR',
-        extracted
-          ? `Overpass API error (HTTP ${response.status}): ${extracted}`
+        sanitizedExtracted
+          ? `Overpass API error (HTTP ${response.status}): ${sanitizedExtracted}`
           : `Overpass API error (HTTP ${response.status}).`,
         !isPermanentClientError,
+        {
+          category: isPermanentClientError ? 'client_error' : 'http_error',
+          httpStatus: response.status,
+          sanitizedMessage: sanitizedExtracted ?? undefined,
+        },
       );
     }
 
     const looksHtml = contentType.includes('html') || /^\s*</.test(rawText);
     if (looksHtml) {
       const extracted = extractHtmlErrorMessage(rawText);
-      if (extracted && isCapacityText(extracted)) {
+      const sanitizedExtracted = extracted ? sanitizeErrorText(extracted) : null;
+      if (sanitizedExtracted && isCapacityText(sanitizedExtracted)) {
         throw new OsmUpstreamError(
           'OSM_OVERPASS_BUSY',
-          `Overpass API is at capacity: ${extracted}. Wait before retrying.`,
+          `Overpass API is at capacity: ${sanitizedExtracted}. Wait before retrying.`,
+          true,
+          {
+            category: 'upstream_busy',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedExtracted,
+          },
         );
       }
-      if (extracted && /timed out|timeout/i.test(extracted)) {
-        throw new OsmUpstreamError('OSM_TIMEOUT', `Overpass API timed out: ${extracted}`);
+      if (sanitizedExtracted && /timed out|timeout/i.test(sanitizedExtracted)) {
+        throw new OsmUpstreamError(
+          'OSM_TIMEOUT',
+          `Overpass API timed out: ${sanitizedExtracted}`,
+          true,
+          {
+            category: 'upstream_timeout',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedExtracted,
+          },
+        );
       }
       throw new OsmUpstreamError(
         'OSM_HTML_ERROR',
-        extracted
-          ? `Overpass API returned an HTML error response instead of JSON: ${extracted}`
+        sanitizedExtracted
+          ? `Overpass API returned an HTML error response instead of JSON: ${sanitizedExtracted}`
           : 'Overpass API returned an unexpected HTML response instead of JSON.',
+        true,
+        {
+          category: 'html_response',
+          httpStatus: response.status,
+          sanitizedMessage: sanitizedExtracted ?? undefined,
+        },
       );
     }
 
@@ -674,16 +1022,29 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       throw new OsmUpstreamError(
         'OSM_INVALID_RESPONSE',
         'Overpass API returned a malformed or non-JSON payload.',
+        true,
+        { category: 'invalid_json', httpStatus: response.status },
       );
     }
 
     if (payload.remark && /error|timed out|timeout/i.test(payload.remark)) {
-      const code = /timed out|timeout/i.test(payload.remark)
+      const sanitizedRemark = sanitizeErrorText(payload.remark);
+      const code = /timed out|timeout/i.test(sanitizedRemark)
         ? 'OSM_TIMEOUT'
-        : isCapacityText(payload.remark)
+        : isCapacityText(sanitizedRemark)
           ? 'OSM_OVERPASS_BUSY'
           : 'OSM_UPSTREAM_ERROR';
-      throw new OsmUpstreamError(code, `Overpass API remark: ${payload.remark}`);
+      const category =
+        code === 'OSM_TIMEOUT'
+          ? 'remark_timeout'
+          : code === 'OSM_OVERPASS_BUSY'
+            ? 'remark_busy'
+            : 'remark_error';
+      throw new OsmUpstreamError(code, `Overpass API remark: ${sanitizedRemark}`, true, {
+        category,
+        httpStatus: response.status,
+        sanitizedMessage: sanitizedRemark,
+      });
     }
 
     return payload;
@@ -699,12 +1060,21 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
     } catch (primaryErr) {
       const isRetryable =
         primaryErr instanceof OsmUpstreamError ? primaryErr.retryable : true;
-      if (!this.overpassFallbackUrl || !isRetryable) {
+      const shouldAttemptFallback = Boolean(this.overpassFallbackUrl) && isRetryable;
+      logOverpassEndpointFailure(this.overpassApiUrl, primaryErr, shouldAttemptFallback, 'primary');
+
+      if (!shouldAttemptFallback) {
         throw primaryErr;
       }
+
       // At most ONE controlled fallback attempt per request for transient/upstream failures
-      const payload = await this.fetchFromOverpassEndpoint(this.overpassFallbackUrl, overpassQl);
-      return { payload, fallbackUsed: true };
+      try {
+        const payload = await this.fetchFromOverpassEndpoint(this.overpassFallbackUrl, overpassQl);
+        return { payload, fallbackUsed: true };
+      } catch (fallbackErr) {
+        logOverpassEndpointFailure(this.overpassFallbackUrl, fallbackErr, true, 'fallback');
+        throw fallbackErr;
+      }
     }
   }
 
@@ -731,9 +1101,7 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       errorCode: isTimeout ? 'OSM_TIMEOUT' : 'OSM_UPSTREAM_ERROR',
       statusMessage: isTimeout
         ? `Overpass API request timed out after ${Math.round(this.timeoutMs / 1000)}s.`
-        : err instanceof Error
-          ? err.message
-          : 'OpenStreetMap discovery request failed.',
+        : 'OpenStreetMap discovery request failed due to an unexpected upstream error.',
       attribution: OSM_ATTRIBUTION,
       license: OSM_LICENSE,
       coverageDisclosure: OSM_COVERAGE_DISCLOSURE,

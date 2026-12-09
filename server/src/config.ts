@@ -1,6 +1,10 @@
 import dotenv from 'dotenv';
 import path from 'node:path';
 import type { IntegrationStatus } from '@samadhan/shared';
+import {
+  DEFAULT_OVERPASS_URL,
+  normalizeAndValidateOverpassUrl,
+} from './integrations/discovery/osmOverpassAdapter.js';
 
 dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
 dotenv.config();
@@ -129,9 +133,16 @@ export function loadConfig(): AppConfig {
     enableGooglePlaces: process.env.ENABLE_GOOGLE_PLACES === 'true',
     googlePlacesApiKey: process.env.GOOGLE_PLACES_API_KEY || '',
     enableOsmDiscovery: process.env.ENABLE_OSM_DISCOVERY !== 'false',
-    overpassApiUrl:
-      (process.env.OVERPASS_API_URL || 'https://overpass-api.de/api/interpreter').trim(),
-    overpassFallbackUrl: (process.env.OVERPASS_FALLBACK_URL || '').trim(),
+    overpassApiUrl: normalizeAndValidateOverpassUrl(
+      process.env.OVERPASS_API_URL,
+      DEFAULT_OVERPASS_URL,
+      'OVERPASS_API_URL',
+    ),
+    overpassFallbackUrl: normalizeAndValidateOverpassUrl(
+      process.env.OVERPASS_FALLBACK_URL,
+      '',
+      'OVERPASS_FALLBACK_URL',
+    ),
     nominatimApiUrl: (process.env.NOMINATIM_API_URL || '').trim(),
     osmUserAgent: (process.env.OSM_USER_AGENT || 'SAMADHAN-Discovery/1.0 (+https://samadhan.local)').trim(),
     osmMaxRadiusKm: Number(process.env.OSM_MAX_RADIUS_KM || 15),

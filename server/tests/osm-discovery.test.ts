@@ -12,6 +12,7 @@ function makeOsmTestApp(overrides?: {
   osmRateLimitMax?: number;
   enableGooglePlaces?: boolean;
   googlePlacesApiKey?: string;
+  overpassApiUrl?: string;
   overpassFallbackUrl?: string;
 }) {
   return createApp({
@@ -36,7 +37,7 @@ function makeOsmTestApp(overrides?: {
       enableGooglePlaces: overrides?.enableGooglePlaces ?? false,
       googlePlacesApiKey: overrides?.googlePlacesApiKey ?? '',
       enableOsmDiscovery: true,
-      overpassApiUrl: 'https://overpass-api.de/api/interpreter',
+      overpassApiUrl: overrides?.overpassApiUrl ?? 'https://overpass-api.de/api/interpreter',
       overpassFallbackUrl: overrides?.overpassFallbackUrl ?? '',
       osmUserAgent: 'SAMADHAN-Test/1.0',
       osmMaxRadiusKm: 15,
@@ -665,10 +666,397 @@ describe('OpenStreetMap Overpass Discovery, Rate Limiting & ODbL Separation', ()
       bounds,
     });
 
-    expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
     expect(first.cacheHit).toBe(false);
     expect(second.cacheHit).toBe(false);
     expect(first.candidates[0]?.city).toBe('Bengaluru');
     expect(second.candidates[0]?.city).toBe('Mysuru');
+  });
+
+  it('classifies undici fetch cause errors (timeout, DNS, network unreachable, reset, TLS) and logs sanitized diagnostics without leaking URLs', async () => {
+    const scenarios = [
+      {
+        name: 'connect timeout (UND_ERR_CONNECT_TIMEOUT)',
+        cause: Object.assign(new Error('Connect Timeout Error (attempted https://secret-primary.example.com/api/interpreter?token=supersecret)'), {
+          code: 'UND_ERR_CONNECT_TIMEOUT',
+          errno: -110,
+          syscall: 'connect',
+        }),
+        expectedStatus: 504,
+        expectedCode: 'OSM_TIMEOUT',
+        expectedCategory: 'connect_timeout',
+        expectedCauseCode: 'UND_ERR_CONNECT_TIMEOUT',
+      },
+      {
+        name: 'DNS failure (ENOTFOUND)',
+        cause: Object.assign(new Error('getaddrinfo ENOTFOUND secret-primary.example.com'), {
+          code: 'ENOTFOUND',
+          errno: -3008,
+          syscall: 'getaddrinfo',
+        }),
+        expectedStatus: 502,
+        expectedCode: 'OSM_DNS_ERROR',
+        expectedCategory: 'dns_error',
+        expectedCauseCode: 'ENOTFOUND',
+      },
+      {
+        name: 'IPv6 / network unreachable (ENETUNREACH)',
+        cause: Object.assign(new Error('connect ENETUNREACH 2001:db8::1:443'), {
+          code: 'ENETUNREACH',
+          errno: -101,
+          syscall: 'connect',
+        }),
+        expectedStatus: 502,
+        expectedCode: 'OSM_NETWORK_UNREACHABLE',
+        expectedCategory: 'network_unreachable',
+        expectedCauseCode: 'ENETUNREACH',
+      },
+      {
+        name: 'connection reset (ECONNRESET)',
+        cause: Object.assign(new Error('read ECONNRESET'), {
+          code: 'ECONNRESET',
+          errno: -104,
+          syscall: 'read',
+        }),
+        expectedStatus: 502,
+        expectedCode: 'OSM_CONNECTION_FAILED',
+        expectedCategory: 'connection_failed',
+        expectedCauseCode: 'ECONNRESET',
+      },
+      {
+        name: 'TLS verification failure (UNABLE_TO_VERIFY_LEAF_SIGNATURE)',
+        cause: Object.assign(new Error('unable to verify the first certificate'), {
+          code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+          syscall: 'connect',
+        }),
+        expectedStatus: 502,
+        expectedCode: 'OSM_TLS_ERROR',
+        expectedCategory: 'tls_error',
+        expectedCauseCode: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+      },
+    ];
+
+    for (const [idx, scenario] of scenarios.entries()) {
+      const { app } = makeOsmTestApp({
+        overpassApiUrl: 'https://primary-overpass.example.com/private/path?api_key=leak-me',
+      });
+      const login = await invokeApp(app, 'POST', '/api/auth/login', {
+        body: { email: 'orgadmin@apexpay.in', password: 'Samadhan@2026' },
+      });
+      const auth = { Authorization: `Bearer ${login.body.token as string}` };
+
+      const fetchError = new TypeError('fetch failed') as TypeError & { cause?: unknown };
+      fetchError.cause = scenario.cause;
+
+      vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(fetchError);
+      const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      const res = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+        headers: auth,
+        body: {
+          city: `TestCity-${idx}`,
+          centerLat: 12.9716 + idx * 0.01,
+          centerLng: 77.5946,
+          radiusKm: 2,
+          categories: ['Restaurants & Cafes'],
+        },
+      });
+
+      expect(res.status, scenario.name).toBe(scenario.expectedStatus);
+      expect(res.body.code, scenario.name).toBe(scenario.expectedCode);
+      expect(String(res.body.error), scenario.name).not.toContain('primary-overpass.example.com');
+      expect(String(res.body.error), scenario.name).not.toContain('leak-me');
+      expect(String(res.body.error), scenario.name).not.toContain('supersecret');
+
+      expect(consoleErrorSpy, scenario.name).toHaveBeenCalledTimes(1);
+      const [prefix, logMeta] = consoleErrorSpy.mock.calls[0] as [string, Record<string, unknown>];
+      expect(prefix).toBe('[SAMADHAN OSM Overpass Error]');
+      expect(logMeta.endpointHost).toBe('primary-overpass.example.com');
+      expect(logMeta.errorCategory).toBe(scenario.expectedCategory);
+      expect(logMeta.errorCode).toBe(scenario.expectedCode);
+      expect(logMeta.causeCode).toBe(scenario.expectedCauseCode);
+      expect(logMeta.syscall).toBe(scenario.cause.syscall);
+      expect(logMeta.fallbackAttempted).toBe(false);
+      const serializedLog = JSON.stringify(logMeta);
+      expect(serializedLog).not.toContain('/private/path');
+      expect(serializedLog).not.toContain('leak-me');
+      expect(serializedLog).not.toContain('supersecret');
+
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('attempts Overpass fallback at most once on transport errors and logs both attempts cleanly', async () => {
+    const adapter = new OsmOverpassAdapter({
+      overpassApiUrl: ' "https://primary.overpass.example/api/interpreter" ',
+      overpassFallbackUrl: "'https://fallback.overpass.example/api/interpreter'",
+      minRequestIntervalMs: 0,
+    });
+
+    const netErr = new TypeError('fetch failed') as TypeError & { cause?: unknown };
+    netErr.cause = Object.assign(new Error('connect ETIMEDOUT'), {
+      code: 'ETIMEDOUT',
+      syscall: 'connect',
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(netErr)
+      .mockResolvedValueOnce(
+        new Response('Server is busy', {
+          status: 503,
+          headers: { 'Content-Type': 'text/plain' },
+        }),
+      );
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await adapter.discoverLive({
+      organizationId: 'org_1',
+      city: 'Bengaluru',
+      centerLat: 12.9716,
+      centerLng: 77.5946,
+      radiusKm: 2,
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.errorCode).toBe('OSM_OVERPASS_BUSY');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://primary.overpass.example/api/interpreter');
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe('https://fallback.overpass.example/api/interpreter');
+    expect(consoleErrorSpy).toHaveBeenCalledTimes(2);
+
+    const firstLog = consoleErrorSpy.mock.calls[0]?.[1] as Record<string, unknown>;
+    const secondLog = consoleErrorSpy.mock.calls[1]?.[1] as Record<string, unknown>;
+    expect(firstLog.endpointHost).toBe('primary.overpass.example');
+    expect(firstLog.attempt).toBe('primary');
+    expect(firstLog.fallbackAttempted).toBe(true);
+    expect(secondLog.endpointHost).toBe('fallback.overpass.example');
+    expect(secondLog.attempt).toBe('fallback');
+    expect(secondLog.fallbackAttempted).toBe(true);
+    expect(secondLog.httpStatus).toBe(503);
+  });
+
+  it('recovers via OVERPASS_FALLBACK_URL after a primary fetch transport failure and asserts exact fetch URLs', async () => {
+    const adapter = new OsmOverpassAdapter({
+      overpassApiUrl: 'https://primary.overpass.example/api/interpreter',
+      overpassFallbackUrl: 'https://fallback.overpass.example/api/interpreter',
+      minRequestIntervalMs: 0,
+    });
+
+    const connectTimeout = new TypeError('fetch failed') as TypeError & { cause?: unknown };
+    connectTimeout.cause = Object.assign(new Error('Connect Timeout'), {
+      code: 'UND_ERR_CONNECT_TIMEOUT',
+      syscall: 'connect',
+    });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(connectTimeout)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 9201,
+                lat: 12.972,
+                lon: 77.595,
+                tags: { name: 'Recovered Fallback Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    const res = await adapter.discoverLive({
+      organizationId: 'org_1',
+      city: 'Bengaluru',
+      centerLat: 12.9716,
+      centerLng: 77.5946,
+      radiusKm: 2,
+      categories: ['Restaurants & Cafes'],
+    });
+
+    expect(res.ok).toBe(true);
+    expect(res.fallbackUsed).toBe(true);
+    expect(res.candidates).toHaveLength(1);
+    expect(res.candidates[0]?.name).toBe('Recovered Fallback Cafe');
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+    expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://primary.overpass.example/api/interpreter');
+    expect(fetchSpy.mock.calls[1]?.[0]).toBe('https://fallback.overpass.example/api/interpreter');
+  });
+
+  it('classifies AggregateError, nested cause.cause chains, mid-stream response.text() failures, HTTP 401/403 non-retry, and sanitizes unexpected errors', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 1. AggregateError cause (dual-stack IPv4/IPv6 network unreachable)
+    const adapter1 = new OsmOverpassAdapter({ minRequestIntervalMs: 0 });
+    const aggErr = new TypeError('fetch failed') as TypeError & { cause?: unknown };
+    aggErr.cause = new AggregateError(
+      [
+        Object.assign(new Error('connect ENETUNREACH 2001:db8::1:443'), {
+          code: 'ENETUNREACH',
+          syscall: 'connect',
+        }),
+      ],
+      'All promises were rejected',
+    );
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(aggErr);
+    const aggRes = await adapter1.discoverLive({
+      organizationId: 'org_1',
+      city: 'Bengaluru',
+      radiusKm: 2,
+    });
+    expect(aggRes.ok).toBe(false);
+    expect(aggRes.errorCode).toBe('OSM_NETWORK_UNREACHABLE');
+
+    // 2. Nested cause.cause chain (TLS failure wrapped in cause chain)
+    const nestedErr = new TypeError('fetch failed') as TypeError & { cause?: unknown };
+    nestedErr.cause = Object.assign(new Error('socket wrapper'), {
+      cause: Object.assign(new Error('Hostname/IP does not match certificate altnames'), {
+        code: 'ERR_TLS_CERT_ALTNAME_INVALID',
+        syscall: 'connect',
+      }),
+    });
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(nestedErr);
+    const nestedRes = await adapter1.discoverLive({
+      organizationId: 'org_1',
+      city: 'Mumbai',
+      radiusKm: 2,
+    });
+    expect(nestedRes.ok).toBe(false);
+    expect(nestedRes.errorCode).toBe('OSM_TLS_ERROR');
+
+    // 3. Mid-stream response.text() timeout/reset after HTTP 200 triggers fallback once
+    const adapterFallback = new OsmOverpassAdapter({
+      overpassApiUrl: 'https://primary.overpass.example/api/interpreter',
+      overpassFallbackUrl: 'https://fallback.overpass.example/api/interpreter',
+      minRequestIntervalMs: 0,
+    });
+    const streamResetErr = Object.assign(new Error('stream aborted on https://primary.overpass.example?token=secret'), {
+      code: 'ECONNRESET',
+      syscall: 'read',
+    });
+    const midStreamResponse = {
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: vi.fn().mockRejectedValueOnce(streamResetErr),
+    } as unknown as Response;
+
+    const midStreamFetchSpy = vi
+      .spyOn(globalThis, 'fetch');
+    midStreamFetchSpy.mockClear();
+    midStreamFetchSpy
+      .mockResolvedValueOnce(midStreamResponse)
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 9301,
+                lat: 12.973,
+                lon: 77.596,
+                tags: { name: 'Recovered Stream Fallback', shop: 'bakery' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    const midStreamRes = await adapterFallback.discoverLive({
+      organizationId: 'org_1',
+      city: 'Bengaluru',
+      radiusKm: 2,
+    });
+    expect(midStreamRes.ok).toBe(true);
+    expect(midStreamRes.fallbackUsed).toBe(true);
+    expect(midStreamFetchSpy).toHaveBeenCalledTimes(2);
+    expect(midStreamFetchSpy.mock.calls[0]?.[0]).toBe('https://primary.overpass.example/api/interpreter');
+    expect(midStreamFetchSpy.mock.calls[1]?.[0]).toBe('https://fallback.overpass.example/api/interpreter');
+
+    // Mid-stream UND_ERR_BODY_TIMEOUT without fallback -> OSM_TIMEOUT
+    const bodyTimeoutErr = Object.assign(new Error('Body Timeout Error'), {
+      code: 'UND_ERR_BODY_TIMEOUT',
+      syscall: 'read',
+    });
+    const bodyTimeoutResp = {
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: vi.fn().mockRejectedValueOnce(bodyTimeoutErr),
+    } as unknown as Response;
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(bodyTimeoutResp);
+    const timeoutRes = await adapter1.discoverLive({
+      organizationId: 'org_1',
+      city: 'Hyderabad',
+      radiusKm: 2,
+    });
+    expect(timeoutRes.ok).toBe(false);
+    expect(timeoutRes.errorCode).toBe('OSM_TIMEOUT');
+
+    // 4. HTTP 401 and 403 skip fallback completely
+    for (const status of [401, 403]) {
+      const authSpy = vi.spyOn(globalThis, 'fetch');
+      authSpy.mockClear();
+      authSpy.mockResolvedValueOnce(new Response('Denied', { status }));
+      const authRes = await adapterFallback.discoverLive({
+        organizationId: 'org_1',
+        city: status === 401 ? 'Chennai' : 'Pune',
+        centerLat: status === 401 ? 13.0827 : 18.5204,
+        centerLng: status === 401 ? 80.2707 : 73.8567,
+        radiusKm: 2,
+      });
+      expect(authRes.ok).toBe(false);
+      expect(authRes.errorCode).toBe('OSM_CLIENT_ERROR');
+      expect(authSpy).toHaveBeenCalledTimes(1);
+    }
+
+    // 5. Unexpected non-OsmUpstreamError never exposes raw URL/token via mapErrorToResponse
+    const adapterInternal = adapter1 as unknown as {
+      executeOverpassWithOptionalFallback: (ql: string) => Promise<unknown>;
+    };
+    vi.spyOn(adapterInternal, 'executeOverpassWithOptionalFallback').mockRejectedValueOnce(
+      new Error('Unexpected crash at https://internal-secret.example/db?token=topsecret123'),
+    );
+    const unexpectedRes = await adapter1.discoverLive({
+      organizationId: 'org_1',
+      city: 'Kolkata',
+      centerLat: 22.5726,
+      centerLng: 88.3639,
+      radiusKm: 2,
+    });
+    expect(unexpectedRes.ok).toBe(false);
+    expect(unexpectedRes.errorCode).toBe('OSM_UPSTREAM_ERROR');
+    expect(unexpectedRes.statusMessage).not.toContain('internal-secret.example');
+    expect(unexpectedRes.statusMessage).not.toContain('topsecret123');
+    expect(unexpectedRes.statusMessage).toMatch(/unexpected upstream error/i);
+  });
+
+  it('validates OVERPASS_API_URL and OVERPASS_FALLBACK_URL at startup and strips accidental quotes', () => {
+    vi.stubEnv('OVERPASS_API_URL', '  "https://overpass-api.de/api/interpreter"  ');
+    vi.stubEnv('OVERPASS_FALLBACK_URL', '');
+    const cfg = loadConfig();
+    expect(cfg.overpassApiUrl).toBe('https://overpass-api.de/api/interpreter');
+    expect(cfg.overpassFallbackUrl).toBe('');
+
+    vi.stubEnv('OVERPASS_API_URL', 'ftp://overpass-api.de/api/interpreter');
+    expect(() => loadConfig()).toThrow(/OVERPASS_API_URL/i);
+
+    vi.stubEnv('OVERPASS_API_URL', 'not-a-valid-url');
+    expect(() => loadConfig()).toThrow(/OVERPASS_API_URL/i);
+
+    vi.stubEnv('OVERPASS_API_URL', '"https://overpass-api.de/api/interpreter\'');
+    expect(() => loadConfig()).toThrow(/OVERPASS_API_URL/i);
+
+    vi.stubEnv('OVERPASS_API_URL', 'https://overpass-api.de/api/interpreter');
+    vi.stubEnv('OVERPASS_FALLBACK_URL', 'ftp://invalid-fallback.example/api');
+    expect(() => loadConfig()).toThrow(/OVERPASS_FALLBACK_URL/i);
+
+    vi.stubEnv('OVERPASS_FALLBACK_URL', '"invalid url with spaces"');
+    expect(() => loadConfig()).toThrow(/OVERPASS_FALLBACK_URL/i);
   });
 });

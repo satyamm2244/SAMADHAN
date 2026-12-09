@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import L from 'leaflet';
 import { InteractiveMap } from '../components/maps/InteractiveMap';
 import { ToastProvider } from '../components/ui/Toast';
-import { api } from '../lib/api';
+import { ApiError, api } from '../lib/api';
 import { AuthProvider } from '../lib/auth';
 import {
   __resetGoogleMapsLoaderForTests,
@@ -575,6 +575,224 @@ describe('SAMADHAN Frontend & Navigation Utilities', () => {
       expect(removeSpy).toHaveBeenCalledWith('error', expect.any(Function));
     } finally {
       existingScript.remove();
+    }
+  });
+
+  it('shows persistent non-exhaustive OSM error banner instead of misleading No Matching Businesses empty state and clears on subsequent success', async () => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+
+    vi.spyOn(api, 'getCategories').mockResolvedValue({
+      categories: [
+        { id: 'cat_1', name: 'Restaurants & Cafes', slug: 'restaurants-cafes', isCustom: false },
+      ],
+    });
+    vi.spyOn(api, 'searchBusinesses').mockResolvedValue({
+      items: [],
+      pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+      coverageDisclosure: 'Non-exhaustive CRM index.',
+    });
+
+    const discoverOsmSpy = vi
+      .spyOn(api, 'discoverOsm')
+      .mockRejectedValueOnce(
+        new ApiError('Overpass API connection timed out. Try narrowing your radius.', 504),
+      )
+      .mockResolvedValueOnce({
+        configured: true,
+        persistedToCrm: false,
+        retentionPolicy: 'Display-only ODbL preview.',
+        statusMessage: 'Fetched 1 OpenStreetMap POI(s) for 2 km around Bengaluru',
+        attribution: '© OpenStreetMap contributors',
+        license: 'ODbL-1.0',
+        coverageDisclosure: 'OpenStreetMap data is community-contributed and may be incomplete.',
+        cacheHit: false,
+        queryAreaDescription: '2 km around Bengaluru',
+        duplicatesFound: 0,
+        candidates: [
+          {
+            osmType: 'node',
+            osmId: 4001,
+            osmIdentifier: 'node/4001',
+            name: 'Recovered OSM Bakery',
+            category: 'Restaurants & Cafes',
+            osmTags: { shop: 'bakery' },
+            address: '15 Indiranagar, Bengaluru',
+            locality: 'Indiranagar',
+            city: 'Bengaluru',
+            state: 'Karnataka',
+            country: 'India',
+            latitude: 12.978,
+            longitude: 77.64,
+            coordinatesVerified: true,
+            phone: null,
+            email: null,
+            website: null,
+            sourceReferenceUrl: 'https://www.openstreetmap.org/node/4001',
+            attribution: '© OpenStreetMap contributors',
+            license: 'ODbL-1.0',
+            displayOnly: true,
+            alreadyInCrm: false,
+            existingBusinessId: null,
+            duplicateReason: null,
+          },
+        ],
+      });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ToastProvider>
+            <DiscoveryPage />
+          </ToastProvider>
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    const osmBtn = await screen.findByRole('button', { name: /Discover via OpenStreetMap/i });
+    fireEvent.click(osmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/OpenStreetMap Discovery Failed:/i)).toBeInTheDocument();
+    });
+
+    expect(
+      screen.getByText(/A failed discovery request does not mean zero businesses exist in the area/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No Matching Businesses')).not.toBeInTheDocument();
+    expect(screen.getByText(/Saved CRM List \(0 Records for Current Filters\)/i)).toBeInTheDocument();
+
+    // Subsequent successful search clears the persistent warning banner
+    fireEvent.click(osmBtn);
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Recovered OSM Bakery').length).toBeGreaterThanOrEqual(1);
+    });
+
+    expect(discoverOsmSpy).toHaveBeenCalledTimes(2);
+    expect(screen.queryByText(/OpenStreetMap Discovery Failed:/i)).not.toBeInTheDocument();
+  });
+
+  it('clears stale OSM errors when dismissed, when filters are changed or reset, and when switching to Google Places', async () => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+    localStorage.setItem('samadhan_token', 'test-token-for-discovery');
+
+    vi.spyOn(api, 'me').mockResolvedValue({
+      user: {
+        id: 'usr_1',
+        email: 'orgadmin@apexpay.in',
+        fullName: 'Org Admin',
+        role: 'organization_admin',
+        organizationId: 'org_1',
+        organizationName: 'ApexPay',
+        assignedAreas: [],
+        isActive: true,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    });
+    vi.spyOn(api, 'getIntegrationStatus').mockResolvedValue({
+      database: { mode: 'local_sandbox', configured: false, label: 'Local Sandbox' },
+      ai: { configured: false, provider: 'none' },
+      discovery: {
+        googlePlacesConfigured: true,
+        osmDiscoveryConfigured: true,
+        osmAttribution: '© OpenStreetMap contributors (ODbL-1.0)',
+        licensedDirectoryConfigured: false,
+        activeAdapters: ['OpenStreetMap (Overpass API)', 'Google Places API'],
+        coverageNote: 'Non-exhaustive preview.',
+      },
+      maps: {
+        googleMapsConfigured: false,
+        mapboxConfigured: false,
+        routeOptimizationAvailable: false,
+        defaultMapProvider: 'OpenStreetMap (Leaflet)',
+      },
+      email: { configured: false, provider: 'none' },
+    });
+    vi.spyOn(api, 'getCategories').mockResolvedValue({
+      categories: [
+        { id: 'cat_1', name: 'Restaurants & Cafes', slug: 'restaurants-cafes', isCustom: false },
+      ],
+    });
+    const searchBusinessesSpy = vi.spyOn(api, 'searchBusinesses').mockResolvedValue({
+      items: [],
+      pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+      coverageDisclosure: 'Non-exhaustive CRM index.',
+    });
+    vi.spyOn(api, 'discoverOsm').mockRejectedValue(
+      new ApiError('Overpass upstream network unreachable', 502),
+    );
+    const gpSpy = vi.spyOn(api, 'discoverGooglePlaces').mockResolvedValue({
+      configured: true,
+      persistedToCrm: false,
+      retentionPolicy: 'Display only.',
+      placeIdsRetained: 0,
+      savedBusinesses: [],
+      savedCount: 0,
+      duplicatesPrevented: 0,
+      statusMessage: 'Fetched 0 Google Places',
+      attribution: 'Powered by Google',
+      nextPageToken: null,
+      candidates: [],
+    });
+
+    try {
+      render(
+        <MemoryRouter>
+          <AuthProvider>
+            <ToastProvider>
+              <DiscoveryPage />
+            </ToastProvider>
+          </AuthProvider>
+        </MemoryRouter>,
+      );
+
+      const osmBtn = await screen.findByRole('button', { name: /Discover via OpenStreetMap/i });
+
+      // 1. Trigger OSM failure -> click Dismiss
+      fireEvent.click(osmBtn);
+      await waitFor(() => {
+        expect(screen.getByText(/OpenStreetMap Discovery Failed:/i)).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: /^Dismiss$/i }));
+      expect(screen.queryByText(/OpenStreetMap Discovery Failed:/i)).not.toBeInTheDocument();
+      expect(screen.getByText('No Matching Businesses')).toBeInTheDocument();
+
+      // 2. Trigger OSM failure -> click Reset Filters (remains accessible while error is active)
+      fireEvent.click(osmBtn);
+      await waitFor(() => {
+        expect(screen.getByText(/OpenStreetMap Discovery Failed:/i)).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Reset Filters/i }));
+      expect(screen.queryByText(/OpenStreetMap Discovery Failed:/i)).not.toBeInTheDocument();
+
+      // 3. Trigger OSM failure -> change search input -> clears error and triggers CRM search
+      fireEvent.click(osmBtn);
+      await waitFor(() => {
+        expect(screen.getByText(/OpenStreetMap Discovery Failed:/i)).toBeInTheDocument();
+      });
+      const callCountBeforeFilter = searchBusinessesSpy.mock.calls.length;
+      const searchInput = screen.getByPlaceholderText(/Search business name, category, locality/i);
+      fireEvent.change(searchInput, { target: { value: 'coffee' } });
+      expect(screen.queryByText(/OpenStreetMap Discovery Failed:/i)).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(searchBusinessesSpy.mock.calls.length).toBeGreaterThan(callCountBeforeFilter);
+      });
+
+      // 4. Trigger OSM failure -> switch to Live Google Places -> clears stale OSM warning
+      fireEvent.click(osmBtn);
+      await waitFor(() => {
+        expect(screen.getByText(/OpenStreetMap Discovery Failed:/i)).toBeInTheDocument();
+      });
+      const gpBtn = await screen.findByRole('button', { name: /Live Google Places/i });
+      fireEvent.click(gpBtn);
+      await waitFor(() => {
+        expect(gpSpy).toHaveBeenCalledTimes(1);
+      });
+      expect(screen.queryByText(/OpenStreetMap Discovery Failed:/i)).not.toBeInTheDocument();
+      expect(screen.getByText('No Matching Businesses')).toBeInTheDocument();
+    } finally {
+      localStorage.removeItem('samadhan_token');
     }
   });
 });

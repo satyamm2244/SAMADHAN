@@ -73,6 +73,7 @@ export function DiscoveryPage() {
   const [osmAreaDescription, setOsmAreaDescription] = useState<string>('');
   const [osmCacheHit, setOsmCacheHit] = useState<boolean>(false);
   const [discoveringOsm, setDiscoveringOsm] = useState(false);
+  const [osmError, setOsmError] = useState<string | null>(null);
   const [mapBounds, setMapBounds] = useState<MapViewportBounds | null>(null);
 
   const [liveGoogleCandidates, setLiveGoogleCandidates] = useState<LiveGoogleCandidate[]>([]);
@@ -204,9 +205,26 @@ export function DiscoveryPage() {
   }, [fetchBusinesses]);
 
   const toggleSelection = (list: string[], setList: (v: string[]) => void, value: string) => {
+    setOsmError(null);
     setPage(1);
     setList(list.includes(value) ? list.filter((i) => i !== value) : [...list, value]);
   };
+
+  function handleResetFilters() {
+    setOsmError(null);
+    setPage(1);
+    setQuery('');
+    setSelectedCountries([]);
+    setSelectedStates([]);
+    setSelectedCities([]);
+    setSelectedLocalities([]);
+    setSelectedCategories([]);
+    setOnlyNew(false);
+    setOnlyExisting(false);
+    setHasEmail(false);
+    setNotContacted(false);
+    setRadiusKm('');
+  }
 
   async function handleAddCustomCategory() {
     const trimmed = customCategoryInput.trim();
@@ -215,6 +233,7 @@ export function DiscoveryPage() {
       await api.addCustomCategory(trimmed);
       await loadCategories();
       if (!selectedCategories.includes(trimmed)) {
+        setOsmError(null);
         setSelectedCategories((prev) => [...prev, trimmed]);
       }
       setCustomCategoryInput('');
@@ -314,6 +333,7 @@ export function DiscoveryPage() {
   }
 
   async function handleOsmSearch(options: { useMapBounds?: boolean } = {}) {
+    setOsmError(null);
     setDiscoveringOsm(true);
     try {
       const targetCity = selectedCities[0] || 'Bengaluru';
@@ -364,13 +384,18 @@ export function DiscoveryPage() {
         items.length > 0 ? 'success' : 'info',
       );
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : 'OpenStreetMap discovery failed', 'error');
+      const message =
+        err instanceof ApiError ? err.message : 'OpenStreetMap discovery failed';
+      setLiveOsmCandidates([]);
+      setOsmError(message);
+      notify(message, 'error');
     } finally {
       setDiscoveringOsm(false);
     }
   }
 
   async function handleGooglePlacesSearch(nextToken?: string | null) {
+    setOsmError(null);
     setDiscoveringLive(true);
     try {
       const targetCity = selectedCities[0] || 'Bengaluru';
@@ -647,6 +672,7 @@ export function DiscoveryPage() {
               type="search"
               value={query}
               onChange={(e) => {
+                setOsmError(null);
                 setPage(1);
                 setQuery(e.target.value);
               }}
@@ -699,6 +725,7 @@ export function DiscoveryPage() {
               key={chip.label}
               type="button"
               onClick={() => {
+                setOsmError(null);
                 setPage(1);
                 chip.toggle();
               }}
@@ -818,7 +845,11 @@ export function DiscoveryPage() {
                   min={1}
                   max={100}
                   value={radiusKm}
-                  onChange={(e) => setRadiusKm(e.target.value)}
+                  onChange={(e) => {
+                    setOsmError(null);
+                    setPage(1);
+                    setRadiusKm(e.target.value);
+                  }}
                   placeholder="e.g. 10"
                   className="w-28 rounded-full border border-[#01472e]/20 bg-[#fefae0] px-3 py-1.5 text-xs"
                 />
@@ -899,6 +930,24 @@ export function DiscoveryPage() {
       </div>
 
       {/* Split View (Desktop) / Switchable View (Mobile) */}
+      {osmError && (
+        <DataStateBanner
+          tone="warning"
+          title="OpenStreetMap Discovery Failed"
+          description={`${osmError} A failed discovery request does not mean zero businesses exist in the area. Try retrying shortly or narrowing your search area.`}
+          action={
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => setOsmError(null)}
+            >
+              Dismiss
+            </Button>
+          }
+        />
+      )}
+
       <div className="grid gap-6 lg:grid-cols-12">
         {/* Business List */}
         <div
@@ -1181,32 +1230,31 @@ export function DiscoveryPage() {
 
           {loading ? (
             Array.from({ length: 4 }).map((_, i) => <Skeleton key={i} className="h-36 w-full" />)
-          ) : businesses.length === 0 ? (
+          ) : businesses.length === 0 && !osmError ? (
             <EmptyState
               icon={<MapPin className="h-6 w-6" />}
               title="No Matching Businesses"
               description="Try widening your geographical filters or adding a custom business record."
               action={
-                <Button
-                  size="sm"
-                  onClick={() => {
-                    setQuery('');
-                    setSelectedCountries([]);
-                    setSelectedStates([]);
-                    setSelectedCities([]);
-                    setSelectedLocalities([]);
-                    setSelectedCategories([]);
-                    setOnlyNew(false);
-                    setOnlyExisting(false);
-                    setHasEmail(false);
-                    setNotContacted(false);
-                    setRadiusKm('');
-                  }}
-                >
+                <Button size="sm" onClick={handleResetFilters}>
                   Reset Filters
                 </Button>
               }
             />
+          ) : businesses.length === 0 && osmError ? (
+            <Card tone="cream" className="p-5">
+              <p className="text-xs font-bold uppercase tracking-[0.12em] text-[#01472e]">
+                Saved CRM List (0 Records for Current Filters)
+              </p>
+              <p className="mt-1 text-xs leading-relaxed text-[#01472e]/80">
+                Your organization&apos;s CRM has no saved records for these filters. Because the OpenStreetMap request failed, live candidates could not be loaded — this does not mean zero businesses exist in the area.
+              </p>
+              <div className="mt-3">
+                <Button size="sm" variant="outline" onClick={handleResetFilters}>
+                  Reset Filters
+                </Button>
+              </div>
+            </Card>
           ) : (
             businesses.map((biz) => {
               const isSelected = biz.id === selectedBizId;
