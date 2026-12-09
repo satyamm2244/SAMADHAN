@@ -68,7 +68,10 @@ Apply all migrations in `supabase/migrations/` in exact numerical order via the 
   - `ENABLE_GOOGLE_PLACES=false` & `GOOGLE_PLACES_API_KEY` — Google Places remains disabled by default; requires `ENABLE_GOOGLE_PLACES=true` and an active Google Cloud Billing account with `GOOGLE_PLACES_API_KEY` to activate live Google Places display-only discovery. Restricted Places data is never copied into CRM tables.
   - `LICENSED_DIRECTORY_BASE_URL` & `LICENSED_DIRECTORY_API_KEY` — Partner commercial directory feed (required if persistent automated directory indexing in AI Business Radar is desired).
   - `OPENAI_API_KEY` & `OPENAI_MODEL` — AI-assisted email copy generation.
-  - `EMAIL_PROVIDER=none` *(keep `none` in staging unless authorized outbound test domain is configured)*, `EMAIL_FROM_ADDRESS`, `RESEND_API_KEY`.
+  - `EMAIL_PROVIDER=none` *(set `EMAIL_PROVIDER=resend` only when authorized outbound email delivery is ready; never put `RESEND_API_KEY` in Vercel or `VITE_*` variables)*
+  - `RESEND_API_KEY=re_...` *(backend only — obtain from Resend dashboard)*
+  - `EMAIL_FROM_ADDRESS=outreach@yourdomain.com` *(bare email address only, without `"Name <...>"` wrapper; must belong to a **verified domain** in Resend for live recipients, or use Resend's sandbox sender `onboarding@resend.dev` when testing with `delivered@resend.dev`)*
+  - `EMAIL_FROM_NAME=SAMADHAN Outreach` *(display name combined with `EMAIL_FROM_ADDRESS` when building the Resend `From` header)*
 
 ---
 

@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app.js';
-import { loadConfig } from '../src/config.js';
+import { getIntegrationStatus, loadConfig } from '../src/config.js';
 import { detectDuplicateBusiness } from '../src/integrations/discovery/duplicateDetector.js';
 import { GooglePlacesAdapter } from '../src/integrations/discovery/googlePlacesAdapter.js';
+import { ResendEmailAdapter } from '../src/integrations/email/resendAdapter.js';
 import { signUnsubscribeToken } from '../src/routes/campaigns.js';
 import { invokeApp } from './helpers/invokeApp.js';
 
@@ -380,5 +381,283 @@ describe('Audit Regression Suite: Security, Discovery & Email Reliability', () =
     });
     expect(sendRetry.status).toBe(409);
     expect(fetchSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('hardens Resend REST adapter against HTTP errors, timeouts, DNS/network errors, malformed JSON, and sanitizes credentials', async () => {
+    const adapter = new ResendEmailAdapter('re_secret_test_key_12345', 'onboarding@resend.dev', 15_000);
+    expect(adapter.isConfigured()).toBe(true);
+
+    // 1. Success (HTTP 200) extracts messageId and attaches AbortSignal timeout
+    const okSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ id: 're_msg_200' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const okRes = await adapter.send({
+      to: 'delivered@resend.dev',
+      subject: 'Audit Test',
+      textBody: 'Hello',
+      fromAddress: 'onboarding@resend.dev',
+      fromName: 'SAMADHAN Outreach',
+    });
+    expect(okRes).toEqual({ success: true, provider: 'resend', messageId: 're_msg_200' });
+    const reqInit = okSpy.mock.calls[0]?.[1] as RequestInit;
+    expect(reqInit.signal).toBeInstanceOf(AbortSignal);
+    expect(JSON.parse(String(reqInit.body)).from).toBe('SAMADHAN Outreach <onboarding@resend.dev>');
+
+    // 2. HTTP 400 JSON error & HTTP 500 malformed HTML error never leak API key
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({ message: 'Invalid domain for Bearer re_secret_test_key_12345' }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const err400 = await adapter.send({
+      to: 'delivered@resend.dev',
+      subject: 'Bad',
+      textBody: 'Body',
+      fromAddress: 'onboarding@resend.dev',
+      fromName: 'SAMADHAN',
+    });
+    expect(err400.success).toBe(false);
+    expect(err400.provider).toBe('resend');
+    expect(err400.error).toContain('Resend API error (400)');
+    expect(err400.error).not.toContain('re_secret_test_key_12345');
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('<html><body>500 Gateway Error</body></html>', { status: 500 }),
+    );
+    const err500 = await adapter.send({
+      to: 'delivered@resend.dev',
+      subject: 'Err500',
+      textBody: 'Body',
+      fromAddress: 'onboarding@resend.dev',
+      fromName: 'SAMADHAN',
+    });
+    expect(err500.success).toBe(false);
+    expect(err500.error).toContain('Resend API error (500)');
+
+    // 3. DNS / network rejection
+    const dnsErr = new TypeError('fetch failed') as TypeError & { cause?: unknown };
+    dnsErr.cause = Object.assign(new Error('getaddrinfo ENOTFOUND api.resend.com'), {
+      code: 'ENOTFOUND',
+      syscall: 'getaddrinfo',
+    });
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(dnsErr);
+    const dnsRes = await adapter.send({
+      to: 'delivered@resend.dev',
+      subject: 'DNS',
+      textBody: 'Body',
+      fromAddress: 'onboarding@resend.dev',
+      fromName: 'SAMADHAN',
+    });
+    expect(dnsRes.success).toBe(false);
+    expect(dnsRes.error).toMatch(/DNS resolution failed/i);
+
+    // 4. 15-second timeout / AbortError
+    const abortErr = new Error('The operation was aborted due to timeout');
+    abortErr.name = 'TimeoutError';
+    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(abortErr);
+    const timeoutRes = await adapter.send({
+      to: 'delivered@resend.dev',
+      subject: 'Timeout',
+      textBody: 'Body',
+      fromAddress: 'onboarding@resend.dev',
+      fromName: 'SAMADHAN',
+    });
+    expect(timeoutRes.success).toBe(false);
+    expect(timeoutRes.error).toMatch(/timed out after 15s/i);
+
+    // 5. Malformed JSON on HTTP 200
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('not-json{{{', { status: 200 }),
+    );
+    const malformedRes = await adapter.send({
+      to: 'delivered@resend.dev',
+      subject: 'Malformed',
+      textBody: 'Body',
+      fromAddress: 'onboarding@resend.dev',
+      fromName: 'SAMADHAN',
+    });
+    expect(malformedRes.success).toBe(false);
+    expect(malformedRes.error).toMatch(/malformed JSON/i);
+  });
+
+  it('normalizes and validates email config at startup without exposing RESEND_API_KEY in integration status', () => {
+    vi.stubEnv('EMAIL_PROVIDER', '  "RESEND"  ');
+    vi.stubEnv('RESEND_API_KEY', ' "re_mock_normalized_123" ');
+    vi.stubEnv('EMAIL_FROM_ADDRESS', " 'onboarding@resend.dev' ");
+    vi.stubEnv('EMAIL_FROM_NAME', '  "SAMADHAN Sandbox"  ');
+
+    const cfg = loadConfig();
+    expect(cfg.emailProvider).toBe('resend');
+    expect(cfg.resendApiKey).toBe('re_mock_normalized_123');
+    expect(cfg.emailFromAddress).toBe('onboarding@resend.dev');
+    expect(cfg.emailFromName).toBe('SAMADHAN Sandbox');
+
+    const status = getIntegrationStatus(cfg);
+    expect(status.email).toEqual({
+      configured: true,
+      provider: 'resend',
+      fromAddress: 'onboarding@resend.dev',
+    });
+    expect(JSON.stringify(status)).not.toContain('re_mock_normalized_123');
+
+    vi.stubEnv('EMAIL_FROM_ADDRESS', 'Display Name <onboarding@resend.dev>');
+    expect(() => loadConfig()).toThrow(/EMAIL_FROM_ADDRESS/i);
+
+    vi.stubEnv('EMAIL_FROM_ADDRESS', 'onboarding@resend.dev');
+    vi.stubEnv('EMAIL_PROVIDER', 'invalid_provider');
+    expect(() => loadConfig()).toThrow(/EMAIL_PROVIDER/i);
+  });
+
+  it('prevents campaigns from stranding in sending on recipient failures, adapter exceptions, or finalization failures', async () => {
+    const { app, repository } = makeResendConfiguredApp();
+    const login = await invokeApp(app, 'POST', '/api/auth/login', {
+      body: { email: 'orgadmin@apexpay.in', password: 'Samadhan@2026' },
+    });
+    const auth = { Authorization: `Bearer ${login.body.token as string}` };
+
+    const biz1 = await invokeApp(app, 'POST', '/api/businesses', {
+      headers: auth,
+      body: {
+        name: 'Failure Safe Shop 1',
+        category: 'Email Resilience Test',
+        isCustomCategory: true,
+        address: '101 Error Lane',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        country: 'India',
+        email: 'fail1@resilience.example',
+      },
+    });
+    const biz2 = await invokeApp(app, 'POST', '/api/businesses', {
+      headers: auth,
+      body: {
+        name: 'Failure Safe Shop 2',
+        category: 'Email Resilience Test',
+        isCustomCategory: true,
+        address: '102 Recovery Lane',
+        city: 'Bengaluru',
+        state: 'Karnataka',
+        country: 'India',
+        email: 'ok2@resilience.example',
+      },
+    });
+
+    // Scenario A: Recipient 1 fails (unexpected exception in ResendEmailAdapter.send), recipient 2 succeeds
+    const campARes = await invokeApp(app, 'POST', '/api/campaigns', {
+      headers: auth,
+      body: {
+        name: 'Adapter Exception Resilience',
+        subject: 'Hi {{business_name}}',
+        bodyTemplate: 'Body {{unsubscribe_url}}',
+        targetCategories: ['Email Resilience Test'],
+        targetCities: ['Bengaluru'],
+        recipientBusinessIds: [biz1.body.business.id, biz2.body.business.id],
+        consentConfirmed: true,
+        lawfulSourceNote: 'Verified merchant contact',
+      },
+    });
+    const campAId = campARes.body.campaign.id as string;
+    await invokeApp(app, 'POST', `/api/campaigns/${campAId}/approve`, { headers: auth });
+
+    vi.spyOn(ResendEmailAdapter.prototype, 'send').mockImplementationOnce(async (payload) => {
+      if (payload.to === 'fail1@resilience.example') {
+        throw new Error('Unexpected socket boom with re_secret_abc');
+      }
+      return { success: true, provider: 'resend', messageId: 'msg_ok_2' };
+    }).mockImplementationOnce(async (payload) => {
+      if (payload.to === 'fail1@resilience.example') {
+        throw new Error('Unexpected socket boom with re_secret_abc');
+      }
+      return { success: true, provider: 'resend', messageId: 'msg_ok_2' };
+    });
+
+    const sendA = await invokeApp(app, 'POST', `/api/campaigns/${campAId}/send`, {
+      headers: auth,
+    });
+    expect(sendA.status).toBe(200);
+    expect(sendA.body.campaign.status).toBe('sent');
+    expect(sendA.body.campaign.status).not.toBe('sending');
+    expect(sendA.body.campaign.deliveredCount).toBe(1);
+    expect(sendA.body.campaign.bouncedCount).toBe(1);
+
+    const detailA = await invokeApp(app, 'GET', `/api/campaigns/${campAId}`, { headers: auth });
+    const recipientsA = detailA.body.recipients as Array<{
+      email: string;
+      status: string;
+      errorMessage: string | null;
+    }>;
+    const failedRec = recipientsA.find((r) => r.email === 'fail1@resilience.example');
+    const sentRec = recipientsA.find((r) => r.email === 'ok2@resilience.example');
+    expect(failedRec?.status).toBe('failed');
+    expect(failedRec?.errorMessage).not.toContain('re_secret_abc');
+    expect(sentRec?.status).toBe('sent');
+
+    // Scenario B: All recipients fail -> campaign status becomes 'failed', never 'sent' or 'sending'
+    const campBRes = await invokeApp(app, 'POST', '/api/campaigns', {
+      headers: auth,
+      body: {
+        name: 'All Recipients Fail Test',
+        subject: 'Hi {{business_name}}',
+        bodyTemplate: 'Body {{unsubscribe_url}}',
+        targetCategories: ['Email Resilience Test'],
+        targetCities: ['Bengaluru'],
+        recipientBusinessIds: [biz1.body.business.id],
+        consentConfirmed: true,
+        lawfulSourceNote: 'Verified merchant contact',
+      },
+    });
+    const campBId = campBRes.body.campaign.id as string;
+    await invokeApp(app, 'POST', `/api/campaigns/${campBId}/approve`, { headers: auth });
+
+    vi.spyOn(ResendEmailAdapter.prototype, 'send').mockResolvedValueOnce({
+      success: false,
+      provider: 'resend',
+      error: 'Resend API error (400): Domain not verified',
+    });
+
+    const sendB = await invokeApp(app, 'POST', `/api/campaigns/${campBId}/send`, {
+      headers: auth,
+    });
+    expect(sendB.status).toBe(200);
+    expect(sendB.body.campaign.status).toBe('failed');
+    expect(sendB.body.campaign.sentAt).toBeNull();
+
+    // Scenario C: finalizeCampaignDispatch throws when 0 deliveries occurred -> lock reverts from 'sending' to 'approved'
+    const campCRes = await invokeApp(app, 'POST', '/api/campaigns', {
+      headers: auth,
+      body: {
+        name: 'Finalize Failure Lock Recovery',
+        subject: 'Hi {{business_name}}',
+        bodyTemplate: 'Body {{unsubscribe_url}}',
+        targetCategories: ['Email Resilience Test'],
+        targetCities: ['Bengaluru'],
+        recipientBusinessIds: [biz1.body.business.id],
+        consentConfirmed: true,
+        lawfulSourceNote: 'Verified merchant contact',
+      },
+    });
+    const campCId = campCRes.body.campaign.id as string;
+    await invokeApp(app, 'POST', `/api/campaigns/${campCId}/approve`, { headers: auth });
+
+    vi.spyOn(ResendEmailAdapter.prototype, 'send').mockResolvedValueOnce({
+      success: false,
+      provider: 'resend',
+      error: 'Resend timeout',
+    });
+    vi.spyOn(repository, 'finalizeCampaignDispatch').mockRejectedValueOnce(
+      new Error('DB write error'),
+    );
+
+    const sendC = await invokeApp(app, 'POST', `/api/campaigns/${campCId}/send`, {
+      headers: auth,
+    });
+    expect(sendC.status).toBe(500);
+
+    const detailC = await invokeApp(app, 'GET', `/api/campaigns/${campCId}`, { headers: auth });
+    expect(detailC.body.campaign.status).toBe('approved');
   });
 });

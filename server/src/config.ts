@@ -5,6 +5,18 @@ import {
   DEFAULT_OVERPASS_URL,
   normalizeAndValidateOverpassUrl,
 } from './integrations/discovery/osmOverpassAdapter.js';
+import { isValidSenderEmail } from './integrations/email/resendAdapter.js';
+
+function normalizeEnvValue(raw: string | undefined): string {
+  let cleaned = (raw ?? '').trim();
+  if (
+    (cleaned.startsWith('"') && cleaned.endsWith('"') && cleaned.length >= 2) ||
+    (cleaned.startsWith("'") && cleaned.endsWith("'") && cleaned.length >= 2)
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  return cleaned;
+}
 
 dotenv.config({ path: path.resolve(process.cwd(), '../.env') });
 dotenv.config();
@@ -110,9 +122,28 @@ export function loadConfig(): AppConfig {
             ? 1
             : false;
 
-  const emailProviderRaw = (process.env.EMAIL_PROVIDER || 'none').toLowerCase();
+  const emailProviderRaw = normalizeEnvValue(process.env.EMAIL_PROVIDER).toLowerCase();
+  if (
+    emailProviderRaw &&
+    emailProviderRaw !== 'resend' &&
+    emailProviderRaw !== 'ses' &&
+    emailProviderRaw !== 'none'
+  ) {
+    throw new Error(
+      'Invalid EMAIL_PROVIDER: must be one of "resend", "ses", or "none".',
+    );
+  }
   const emailProvider =
     emailProviderRaw === 'resend' || emailProviderRaw === 'ses' ? emailProviderRaw : 'none';
+  const emailFromAddress = normalizeEnvValue(process.env.EMAIL_FROM_ADDRESS);
+  const emailFromName = normalizeEnvValue(process.env.EMAIL_FROM_NAME) || 'SAMADHAN Outreach';
+  const resendApiKey = normalizeEnvValue(process.env.RESEND_API_KEY);
+
+  if (emailProvider !== 'none' && emailFromAddress && !isValidSenderEmail(emailFromAddress)) {
+    throw new Error(
+      'Invalid EMAIL_FROM_ADDRESS: must be a bare valid email address (e.g. outreach@yourdomain.com).',
+    );
+  }
 
   return {
     port: Number(process.env.PORT || 4000),
@@ -152,9 +183,9 @@ export function loadConfig(): AppConfig {
     licensedDirectoryApiKey: process.env.LICENSED_DIRECTORY_API_KEY || '',
     licensedDirectoryBaseUrl: process.env.LICENSED_DIRECTORY_BASE_URL || '',
     emailProvider,
-    emailFromAddress: process.env.EMAIL_FROM_ADDRESS || '',
-    emailFromName: process.env.EMAIL_FROM_NAME || 'SAMADHAN Outreach',
-    resendApiKey: process.env.RESEND_API_KEY || '',
+    emailFromAddress,
+    emailFromName,
+    resendApiKey,
     awsRegion: process.env.AWS_REGION || '',
     awsAccessKeyId: process.env.AWS_ACCESS_KEY_ID || '',
     awsSecretAccessKey: process.env.AWS_SECRET_ACCESS_KEY || '',
@@ -189,10 +220,16 @@ export function getIntegrationStatus(cfg: AppConfig): IntegrationStatus {
   const licensedDirectoryConfigured = Boolean(
     cfg.licensedDirectoryApiKey && cfg.licensedDirectoryBaseUrl,
   );
+  const hasValidSenderEmail = isValidSenderEmail(cfg.emailFromAddress);
   const emailConfigured =
-    (cfg.emailProvider === 'resend' && Boolean(cfg.resendApiKey && cfg.emailFromAddress)) ||
+    (cfg.emailProvider === 'resend' && Boolean(cfg.resendApiKey.trim() && hasValidSenderEmail)) ||
     (cfg.emailProvider === 'ses' &&
-      Boolean(cfg.awsRegion && cfg.awsAccessKeyId && cfg.awsSecretAccessKey && cfg.emailFromAddress));
+      Boolean(
+        cfg.awsRegion &&
+          cfg.awsAccessKeyId &&
+          cfg.awsSecretAccessKey &&
+          hasValidSenderEmail,
+      ));
 
   const activeAdapters: string[] = ['Manual / Field Verification'];
   if (osmDiscoveryConfigured) activeAdapters.push('OpenStreetMap (Overpass API)');

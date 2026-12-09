@@ -214,14 +214,8 @@ export function createCampaignsRouter(repo: SamadhanRepository, config: AppConfi
           String(req.params.id),
         );
 
-        if (pendingRecipients.length === 0) {
-          await repo.revertCampaignDispatchLock(req.user!.organizationId, campaign.id);
-          res.status(400).json({
-            error: 'No eligible non-suppressed pending recipients in this campaign.',
-          });
-          return;
-        }
-
+        let finalized = false;
+        let dispatchedAnySuccess = false;
         const results: Array<{
           recipientId: string;
           success: boolean;
@@ -230,56 +224,94 @@ export function createCampaignsRouter(repo: SamadhanRepository, config: AppConfi
           error?: string;
         }> = [];
 
-        for (const rec of pendingRecipients) {
-          if (await repo.isEmailUnsubscribed(req.user!.organizationId, rec.email)) {
-            results.push({
-              recipientId: rec.id,
-              success: false,
-              suppressed: true,
-              error: 'Suppressed by live unsubscribe record prior to dispatch',
+        try {
+          if (pendingRecipients.length === 0) {
+            await repo.revertCampaignDispatchLock(req.user!.organizationId, campaign.id);
+            finalized = true;
+            res.status(400).json({
+              error: 'No eligible non-suppressed pending recipients in this campaign.',
             });
-            continue;
+            return;
           }
 
-          const unsubToken = signUnsubscribeToken(
+          for (const rec of pendingRecipients) {
+            try {
+              if (await repo.isEmailUnsubscribed(req.user!.organizationId, rec.email)) {
+                results.push({
+                  recipientId: rec.id,
+                  success: false,
+                  suppressed: true,
+                  error: 'Suppressed by live unsubscribe record prior to dispatch',
+                });
+                continue;
+              }
+
+              const unsubToken = signUnsubscribeToken(
+                req.user!.organizationId,
+                rec.email,
+                config.jwtSecret,
+              );
+              const unsubscribeUrl = `${config.corsOrigins[0] || ''}/api/public/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+
+              const personalizedSubject = campaign.subject
+                .replace(/\{\{business_name\}\}/g, rec.businessName)
+                .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '');
+              const personalizedBody = campaign.bodyTemplate
+                .replace(/\{\{business_name\}\}/g, rec.businessName)
+                .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '')
+                .replace(/\{\{unsubscribe_url\}\}/g, unsubscribeUrl);
+
+              const sendResult = await activeAdapter.send({
+                to: rec.email,
+                subject: personalizedSubject,
+                textBody: personalizedBody,
+                fromAddress: config.emailFromAddress,
+                fromName: config.emailFromName,
+              });
+              if (sendResult.success) {
+                dispatchedAnySuccess = true;
+              }
+              results.push({
+                recipientId: rec.id,
+                success: sendResult.success,
+                messageId: sendResult.messageId,
+                error: sendResult.error,
+              });
+            } catch (recErr) {
+              const sanitized =
+                recErr instanceof Error
+                  ? recErr.message
+                      .replace(/\b(Bearer|Basic)\s+[^\s]+/gi, '$1 [redacted]')
+                      .replace(/\bre_[A-Za-z0-9_]+\b/g, 're_[redacted]')
+                      .slice(0, 180)
+                  : '';
+              results.push({
+                recipientId: rec.id,
+                success: false,
+                error: sanitized || 'Unexpected email provider dispatch failure',
+              });
+            }
+          }
+
+          const updatedCampaign = await repo.finalizeCampaignDispatch(
             req.user!.organizationId,
-            rec.email,
-            config.jwtSecret,
+            campaign.id,
+            activeAdapter.provider,
+            results,
+            req.user!,
           );
-          const unsubscribeUrl = `${config.corsOrigins[0] || ''}/api/public/unsubscribe?token=${encodeURIComponent(unsubToken)}`;
+          finalized = true;
 
-          const personalizedSubject = campaign.subject
-            .replace(/\{\{business_name\}\}/g, rec.businessName)
-            .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '');
-          const personalizedBody = campaign.bodyTemplate
-            .replace(/\{\{business_name\}\}/g, rec.businessName)
-            .replace(/\{\{city\}\}/g, campaign.targetCities[0] || '')
-            .replace(/\{\{unsubscribe_url\}\}/g, unsubscribeUrl);
-
-          const sendResult = await activeAdapter.send({
-            to: rec.email,
-            subject: personalizedSubject,
-            textBody: personalizedBody,
-            fromAddress: config.emailFromAddress,
-            fromName: config.emailFromName,
-          });
-          results.push({
-            recipientId: rec.id,
-            success: sendResult.success,
-            messageId: sendResult.messageId,
-            error: sendResult.error,
-          });
+          res.json({ campaign: updatedCampaign, dispatchResults: results });
+        } finally {
+          if (!finalized && !dispatchedAnySuccess) {
+            try {
+              await repo.revertCampaignDispatchLock(req.user!.organizationId, campaign.id);
+            } catch {
+              // Best-effort lock recovery only when no external email was sent
+            }
+          }
         }
-
-        const updatedCampaign = await repo.finalizeCampaignDispatch(
-          req.user!.organizationId,
-          campaign.id,
-          activeAdapter.provider,
-          results,
-          req.user!,
-        );
-
-        res.json({ campaign: updatedCampaign, dispatchResults: results });
       } catch (err) {
         next(err);
       }
