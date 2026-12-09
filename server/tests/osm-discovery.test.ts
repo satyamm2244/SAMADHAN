@@ -1059,4 +1059,550 @@ describe('OpenStreetMap Overpass Discovery, Rate Limiting & ODbL Separation', ()
     vi.stubEnv('OVERPASS_FALLBACK_URL', '"invalid url with spaces"');
     expect(() => loadConfig()).toThrow(/OVERPASS_FALLBACK_URL/i);
   });
+
+  it('optimizes Overpass queries with higher maxsize, indexed tag ordering, and subdivides 2x2 tiles with deduplication on memory errors', async () => {
+    const { app } = makeOsmTestApp({
+      overpassFallbackUrl: 'https://fallback-overpass.example/api/interpreter',
+    });
+    const login = await invokeApp(app, 'POST', '/api/auth/login', {
+      body: { email: 'orgadmin@apexpay.in', password: 'Samadhan@2026' },
+    });
+    const auth = { Authorization: `Bearer ${login.body.token as string}` };
+
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 1. Primary memory exhaustion on Search This Map Area triggers 2x2 subdivision (never repeating full query on fallback)
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [],
+            remark:
+              'runtime error: Query ran out of memory in "query" at line 3. It would need at least 32 MB of RAM to continue.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 7701,
+                lat: 12.97,
+                lon: 77.59,
+                tags: { name: 'Boundary Shared Cafe', amenity: 'cafe' },
+              },
+              {
+                type: 'way',
+                id: 7702,
+                center: { lat: 12.96, lon: 77.58 },
+                tags: { name: 'Southwest Quadrant Shop', shop: 'books' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              // Duplicate boundary POI must be deduplicated cleanly across tiles
+              {
+                type: 'node',
+                id: 7701,
+                lat: 12.97,
+                lon: 77.59,
+                tags: { name: 'Boundary Shared Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ elements: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 7703,
+                lat: 12.985,
+                lon: 77.61,
+                tags: { name: 'Northeast Quadrant Pharmacy', amenity: 'pharmacy' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const res = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        bounds: { south: 12.95, west: 77.57, north: 13.0, east: 77.62 },
+        customQuery: 'Coffee',
+        limit: 30,
+      },
+    });
+
+    expect(res.status).toBe(200);
+    expect(res.body.persistedToCrm).toBe(false);
+    expect(res.body.partialResults).toBe(false);
+    expect(res.body.incompleteCoverage).toBe(false);
+    expect(res.body.tilesAttempted).toBe(4);
+    expect(res.body.tilesSucceeded).toBe(4);
+    expect(fetchSpy).toHaveBeenCalledTimes(5);
+    // All 5 calls go to primary only (memory error skips identical query on fallback)
+    for (const call of fetchSpy.mock.calls) {
+      expect(call[0]).toBe('https://overpass-api.de/api/interpreter');
+    }
+
+    const fullQueryQl = new URLSearchParams(String(fetchSpy.mock.calls[0]?.[1]?.body || '')).get('data') || '';
+    expect(fullQueryQl).toContain('[maxsize:67108864]');
+    expect(fullQueryQl).toContain('nw["shop"]["name"~"Coffee",i]');
+    expect(fullQueryQl).toContain('out center tags 30;');
+
+    const candidates = res.body.candidates as Array<{ osmIdentifier: string }>;
+    expect(candidates.map((c) => c.osmIdentifier)).toEqual([
+      'node/7701',
+      'way/7702',
+      'node/7703',
+    ]);
+
+    // 2. Partial tile failure returns useful partial results with incomplete-coverage disclosure and skips caching
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          '<html><body><p><strong>Error</strong>: runtime error: Query ran out of memory in "query" at line 3.</p></body></html>',
+          { status: 200, headers: { 'Content-Type': 'text/html' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 7801,
+                lat: 12.96,
+                lon: 77.58,
+                tags: { name: 'Partial Tile Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({
+              elements: [],
+              remark: 'runtime error: Query ran out of memory in "query" at line 3.',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      );
+
+    const partialRes = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        bounds: { south: 12.94, west: 77.56, north: 12.99, east: 77.61 },
+        categories: ['Restaurants & Cafes'],
+        limit: 30,
+      },
+    });
+    expect(partialRes.status).toBe(200);
+    expect(partialRes.body.partialResults).toBe(true);
+    expect(partialRes.body.incompleteCoverage).toBe(true);
+    expect(partialRes.body.tilesExpected).toBe(4);
+    expect(partialRes.body.tilesAttempted).toBe(4);
+    expect(partialRes.body.tilesSucceeded).toBe(1);
+    expect(partialRes.body.tilesSkipped).toBe(0);
+    expect(partialRes.body.coverageDisclosure).toMatch(/Partial|memory limits|zoom in/i);
+    expect(partialRes.body.candidates).toHaveLength(1);
+
+    // Second identical request MUST NOT hit cache (partial results are never cached)
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [],
+            remark: 'runtime error: Query ran out of memory in "query" at line 3.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 7801,
+                lat: 12.96,
+                lon: 77.58,
+                tags: { name: 'Partial Tile Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+    const partialRetry = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        bounds: { south: 12.94, west: 77.56, north: 12.99, east: 77.61 },
+        categories: ['Restaurants & Cafes'],
+        limit: 30,
+      },
+    });
+    expect(partialRetry.status).toBe(200);
+    expect(partialRetry.body.cacheHit).toBe(false);
+    expect(partialRetry.body.partialResults).toBe(true);
+    expect(fetchSpy.mock.calls.length).toBe(10);
+
+    // 3. All tiles fail with memory limit -> 503 OSM_MEMORY_EXCEEDED (bounded to 1 + 4 calls total)
+    fetchSpy.mockReset();
+    fetchSpy.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            elements: [],
+            remark: 'runtime error: Query ran out of memory. It would need at least 32 MB of RAM.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+    );
+
+    const failRes = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        bounds: { south: 12.9, west: 77.5, north: 12.95, east: 77.55 },
+        limit: 20,
+      },
+    });
+    expect(failRes.status).toBe(503);
+    expect(failRes.body.code).toBe('OSM_MEMORY_EXCEEDED');
+    expect(fetchSpy).toHaveBeenCalledTimes(5);
+
+    // 4a. Rectangular bounds query stopping early on result limit marks incompleteCoverage=true, tilesSkipped=3, and does NOT cache
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          'runtime error: Query ran out of memory in "query" at line 3. Would need at least 1 GiB.',
+          { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 7905,
+                lat: 12.91,
+                lon: 77.51,
+                tags: { name: 'SW Tile 1 Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const cappedBoundsRes = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        bounds: { south: 12.9, west: 77.5, north: 12.96, east: 77.56 },
+        limit: 1,
+        categories: ['Restaurants & Cafes'],
+      },
+    });
+    expect(cappedBoundsRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(2); // 200 text/plain OOM triggered subdivision; stopped after tile 1 hit limit=1
+    expect(cappedBoundsRes.body.partialResults).toBe(true);
+    expect(cappedBoundsRes.body.incompleteCoverage).toBe(true);
+    expect(cappedBoundsRes.body.tilesExpected).toBe(4);
+    expect(cappedBoundsRes.body.tilesAttempted).toBe(1);
+    expect(cappedBoundsRes.body.tilesSucceeded).toBe(1);
+    expect(cappedBoundsRes.body.tilesSkipped).toBe(3);
+
+    // Verify early-stopped incomplete result was NOT cached
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          elements: [
+            {
+              type: 'node',
+              id: 7906,
+              lat: 12.91,
+              lon: 77.51,
+              tags: { name: 'Fresh Non-Cached Bounds Cafe', amenity: 'cafe' },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      ),
+    );
+    const secondBoundsRes = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        bounds: { south: 12.9, west: 77.5, north: 12.96, east: 77.56 },
+        limit: 1,
+        categories: ['Restaurants & Cafes'],
+      },
+    });
+    expect(secondBoundsRes.status).toBe(200);
+    expect(secondBoundsRes.body.cacheHit).toBe(false);
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+
+    // 4b. Radius search collects across ALL 4 quadrants (never stops after Tile 1), filters by Haversine, and sorts nearest-first before slicing to limit=1
+    fetchSpy.mockReset();
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [],
+            remark: 'runtime error: Query ran out of memory in "query" at line 3.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              // Outside 2 km radius -> rejected by Haversine filter
+              {
+                type: 'node',
+                id: 7901,
+                lat: 12.9875,
+                lon: 77.6105,
+                tags: { name: 'Outside Radius Corner Shop', amenity: 'cafe' },
+              },
+              // Inside 2 km radius (~1.2 km SW from center)
+              {
+                type: 'node',
+                id: 7902,
+                lat: 12.964,
+                lon: 77.586,
+                tags: { name: 'Farther Tile 1 Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ elements: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ elements: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              // Very close to center (~0.06 km NE) in Tile 4 -> must win after distance sorting
+              {
+                type: 'node',
+                id: 7903,
+                lat: 12.972,
+                lon: 77.595,
+                tags: { name: 'Closest Tile 4 Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
+
+    const radiusTileRes = await invokeApp(app, 'POST', '/api/businesses/discover/osm', {
+      headers: auth,
+      body: {
+        city: 'Bengaluru',
+        centerLat: 12.9716,
+        centerLng: 77.5946,
+        radiusKm: 2,
+        limit: 1,
+        categories: ['Restaurants & Cafes'],
+      },
+    });
+    expect(radiusTileRes.status).toBe(200);
+    expect(fetchSpy).toHaveBeenCalledTimes(5); // Inspected all 4 quadrants despite Tile 1 having 1 in-radius item
+    expect(radiusTileRes.body.partialResults).toBe(false);
+    expect(radiusTileRes.body.incompleteCoverage).toBe(false);
+    expect(radiusTileRes.body.candidates).toHaveLength(1);
+    expect((radiusTileRes.body.candidates[0] as { name: string }).name).toBe(
+      'Closest Tile 4 Cafe',
+    );
+  });
+
+  it('enforces end-to-end 25s execution budget, clamps tile/fallback timeouts, stops cleanly on budget expiry, and preserves partial coverage across coalesced requests', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    // 1. Clamp initial/tile/fallback timeouts and halt further requests once budget expires
+    let fakeNow = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    const timeoutSpy = vi.spyOn(AbortSignal, 'timeout');
+
+    const budgetedAdapter = new OsmOverpassAdapter({
+      overpassApiUrl: 'https://primary.overpass.example/api/interpreter',
+      overpassFallbackUrl: 'https://fallback.overpass.example/api/interpreter',
+      timeoutMs: 15_000, // Hard overall budget capped at 25_000 ms
+      minRequestIntervalMs: 0,
+    });
+
+    const budgetFetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      // Call 0 (initial full query): consumes 10_000ms -> remaining budget 15_000ms, returns OOM
+      .mockImplementationOnce(async () => {
+        fakeNow += 10_000;
+        return new Response(
+          JSON.stringify({
+            elements: [],
+            remark: 'runtime error: Query ran out of memory at line 3.',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      })
+      // Call 1 (Tile 1 primary): remaining was 15_000ms -> clamped to 15_000ms; consumes 6_000ms (remaining 9_000ms) -> 502 triggers fallback
+      .mockImplementationOnce(async () => {
+        fakeNow += 6_000;
+        return new Response('Workers busy', { status: 502 });
+      })
+      // Call 2 (Tile 1 fallback): remaining was 9_000ms -> clamped to 9_000ms; consumes 8_900ms (remaining 100ms < 250ms min) -> succeeds with 1 candidate
+      .mockImplementationOnce(async () => {
+        fakeNow += 8_900;
+        return new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 9501,
+                lat: 12.96,
+                lon: 77.58,
+                tags: { name: 'Budget Clamped Tile Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      });
+
+    const budgetRes = await budgetedAdapter.discoverLive({
+      organizationId: 'org_budget',
+      bounds: { south: 12.95, west: 77.57, north: 13.0, east: 77.62 },
+      limit: 30,
+    });
+
+    expect(budgetRes.ok).toBe(true);
+    expect(budgetRes.fallbackUsed).toBe(true);
+    expect(budgetRes.partialResults).toBe(true);
+    expect(budgetRes.incompleteCoverage).toBe(true);
+    expect(budgetRes.tilesExpected).toBe(4);
+    expect(budgetRes.tilesAttempted).toBe(1);
+    expect(budgetRes.tilesSucceeded).toBe(1);
+    expect(budgetRes.tilesSkipped).toBe(3);
+    expect(budgetRes.coverageDisclosure).toMatch(/budget expired/i);
+    // Only 3 fetch calls occurred (initial + Tile 1 primary + Tile 1 fallback); Tiles 2-4 did NOT start!
+    expect(budgetFetchSpy).toHaveBeenCalledTimes(3);
+    expect(timeoutSpy.mock.calls.map((c) => c[0])).toEqual([15_000, 15_000, 9_000]);
+
+    // 2. Fallback skipped if insufficient budget remains after primary error
+    fakeNow = 2_000_000;
+    budgetFetchSpy.mockReset();
+    timeoutSpy.mockClear();
+    budgetFetchSpy.mockImplementationOnce(async () => {
+      fakeNow += 24_900; // Leaves only 100ms (< 250ms minimum) -> fallback must NOT fire
+      return new Response('Gateway Error', { status: 502 });
+    });
+
+    const noFallbackRes = await budgetedAdapter.discoverLive({
+      organizationId: 'org_budget',
+      bounds: { south: 12.91, west: 77.51, north: 12.94, east: 77.54 },
+      limit: 10,
+    });
+    expect(noFallbackRes.ok).toBe(false);
+    expect(noFallbackRes.errorCode).toBe('OSM_OVERPASS_BUSY');
+    expect(budgetFetchSpy).toHaveBeenCalledTimes(1);
+
+    // 3. Coalesced in-flight requests preserve identical partial coverage & tile counts
+    vi.restoreAllMocks();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const coalesceAdapter = new OsmOverpassAdapter({ minRequestIntervalMs: 0 });
+    vi.spyOn(globalThis, 'fetch')
+      .mockImplementationOnce(async () => {
+        await new Promise((r) => setTimeout(r, 15));
+        return new Response(
+          JSON.stringify({ elements: [], remark: 'Query ran out of memory at line 3.' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      })
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            elements: [
+              {
+                type: 'node',
+                id: 9601,
+                lat: 12.96,
+                lon: 77.58,
+                tags: { name: 'Coalesced Partial Cafe', amenity: 'cafe' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      .mockImplementation(
+        async () =>
+          new Response(
+            JSON.stringify({ elements: [], remark: 'Query ran out of memory at line 3.' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+      );
+
+    const [c1, c2] = await Promise.all([
+      coalesceAdapter.discoverLive({
+        organizationId: 'org_c',
+        bounds: { south: 12.95, west: 77.57, north: 13.0, east: 77.62 },
+        limit: 20,
+      }),
+      coalesceAdapter.discoverLive({
+        organizationId: 'org_c',
+        bounds: { south: 12.95, west: 77.57, north: 13.0, east: 77.62 },
+        limit: 20,
+      }),
+    ]);
+
+    expect(c1.partialResults).toBe(true);
+    expect(c2.partialResults).toBe(true);
+    expect(c1.incompleteCoverage).toBe(true);
+    expect(c2.incompleteCoverage).toBe(true);
+    expect(c2.tilesExpected).toBe(4);
+    expect(c2.tilesAttempted).toBe(4);
+    expect(c2.tilesSucceeded).toBe(1);
+    expect(c2.statusMessage).toBe(c1.statusMessage);
+    expect(c2.coverageDisclosure).toBe(c1.coverageDisclosure);
+  });
 });

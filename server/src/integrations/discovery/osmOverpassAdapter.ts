@@ -75,11 +75,28 @@ const CATEGORY_TO_OSM_SELECTORS: Record<string, OsmTagSelector[]> = {
 };
 
 const DEFAULT_COMMERCIAL_SELECTORS: OsmTagSelector[] = [
-  { key: 'shop', valueRegex: '.+' },
-  { key: 'amenity', valueRegex: '^(restaurant|cafe|fast_food|pharmacy|clinic|hospital|bank|fuel|school|college)$' },
-  { key: 'office', valueRegex: '.+' },
+  {
+    key: 'shop',
+    valueRegex:
+      '^(supermarket|convenience|grocery|greengrocer|bakery|pharmacy|chemist|electronics|computer|mobile_phone|clothes|fashion|shoes|books|stationery|hardware|department_store|mall|jewelry|furniture|car|car_repair)$',
+  },
+  {
+    key: 'amenity',
+    valueRegex:
+      '^(restaurant|cafe|fast_food|pharmacy|clinic|hospital|doctors|dentist|bank|fuel|school|college)$',
+  },
+  {
+    key: 'office',
+    valueRegex:
+      '^(company|it|consulting|financial|coworking|estate_agent|logistics|courier|lawyer|accountant)$',
+  },
   { key: 'tourism', valueRegex: '^(hotel|guest_house|hostel)$' },
 ];
+
+const OVERPASS_MAXSIZE_BYTES = 67_108_864; // 64 MiB safe ceiling above Overpass 10 MiB micro-cap
+const MAX_TOTAL_EXECUTION_BUDGET_MS = 25_000;
+const MAX_SUBDIVISION_TILES = 4;
+const MIN_SUBDIVIDABLE_SPAN_DEG = 0.005;
 
 interface OverpassElement {
   type: OsmElementType;
@@ -120,6 +137,12 @@ export interface OsmDiscoverResponse {
   coverageDisclosure: string;
   cacheHit: boolean;
   fallbackUsed?: boolean;
+  partialResults?: boolean;
+  incompleteCoverage?: boolean;
+  tilesExpected?: number;
+  tilesAttempted?: number;
+  tilesSucceeded?: number;
+  tilesSkipped?: number;
   queryAreaDescription: string;
   candidates: OsmDiscoveryCandidate[];
 }
@@ -140,6 +163,12 @@ interface CachedOsmEntry {
   expiresAt: number;
   candidates: OsmDiscoveryCandidate[];
   queryAreaDescription: string;
+  partialResults?: boolean;
+  incompleteCoverage?: boolean;
+  tilesExpected?: number;
+  tilesAttempted?: number;
+  tilesSucceeded?: number;
+  tilesSkipped?: number;
 }
 
 interface OsmErrorDiagnostics {
@@ -464,6 +493,23 @@ function isCapacityText(text: string): boolean {
   );
 }
 
+function isMemoryLimitText(text: string): boolean {
+  return /\b(ran out of memory|out of memory|maxsize|would need at least \d+\s*(?:k|m|g)i?b|memory limit)\b/i.test(
+    text,
+  );
+}
+
+function subdivideBounds2x2(bounds: OsmMapBounds): OsmMapBounds[] {
+  const midLat = (bounds.south + bounds.north) / 2;
+  const midLng = (bounds.west + bounds.east) / 2;
+  return [
+    { south: bounds.south, west: bounds.west, north: midLat, east: midLng },
+    { south: bounds.south, west: midLng, north: midLat, east: bounds.east },
+    { south: midLat, west: bounds.west, north: bounds.north, east: midLng },
+    { south: midLat, west: midLng, north: bounds.north, east: bounds.east },
+  ];
+}
+
 function isValidHttpUrl(raw: string): boolean {
   try {
     const parsed = new URL(raw);
@@ -608,7 +654,18 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
   private readonly geocodeCache = new Map<string, { lat: number; lng: number; expiresAt: number }>();
   private readonly inFlight = new Map<
     string,
-    Promise<{ candidates: OsmDiscoveryCandidate[]; queryAreaDescription: string; fallbackUsed: boolean }>
+    Promise<{
+      candidates: OsmDiscoveryCandidate[];
+      queryAreaDescription: string;
+      fallbackUsed: boolean;
+      partialResults: boolean;
+      incompleteCoverage: boolean;
+      tilesExpected: number;
+      tilesAttempted: number;
+      tilesSucceeded: number;
+      tilesSkipped: number;
+      incompleteReason?: string;
+    }>
   >();
   private lastUpstreamCallAt = 0;
 
@@ -644,11 +701,15 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
   }
 
   private async resolveGeographicArea(input: OsmDiscoverInput): Promise<{
+    bounds: OsmMapBounds;
     filterClause: string;
     description: string;
     cacheGeoKey: string;
     radiusFilter: { centerLat: number; centerLng: number; radiusKm: number } | null;
   } | null> {
+    const formatBoundsClause = (b: OsmMapBounds) =>
+      `(${b.south.toFixed(5)},${b.west.toFixed(5)},${b.north.toFixed(5)},${b.east.toFixed(5)})`;
+
     if (input.bounds) {
       const { south, west, north, east } = input.bounds;
       if (
@@ -659,12 +720,10 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       ) {
         throw new Error('OSM_BOUNDS_TOO_LARGE');
       }
-      const s = south.toFixed(5);
-      const w = west.toFixed(5);
-      const n = north.toFixed(5);
-      const e = east.toFixed(5);
+      const normBounds: OsmMapBounds = { south, west, north, east };
       return {
-        filterClause: `(${s},${w},${n},${e})`,
+        bounds: normBounds,
+        filterClause: formatBoundsClause(normBounds),
         description: `map bounds [${quantizeCoord(south)},${quantizeCoord(west)}..${quantizeCoord(north)},${quantizeCoord(east)}]`,
         cacheGeoKey: `bbox:${quantizeCoord(south)},${quantizeCoord(west)},${quantizeCoord(north)},${quantizeCoord(east)}`,
         radiusFilter: null,
@@ -677,7 +736,8 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
     const buildRadiusArea = (lat: number, lng: number, label: string) => {
       const bbox = radiusToBoundingBox(lat, lng, radiusKm);
       return {
-        filterClause: `(${bbox.south.toFixed(5)},${bbox.west.toFixed(5)},${bbox.north.toFixed(5)},${bbox.east.toFixed(5)})`,
+        bounds: bbox,
+        filterClause: formatBoundsClause(bbox),
         description: `${radiusKm} km around ${label}`,
         cacheGeoKey: `radius:${radiusMeters}:${quantizeCoord(lat)},${quantizeCoord(lng)}`,
         radiusFilter: { centerLat: lat, centerLng: lng, radiusKm },
@@ -769,9 +829,9 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
 
     if (sanitizedCustom.length >= 2) {
       const pattern = sanitizedCustom.replace(/\s+/g, '.*');
-      statements.push(`nw["name"~"${pattern}",i]["shop"]${filterClause};`);
-      statements.push(`nw["name"~"${pattern}",i]["amenity"]${filterClause};`);
-      statements.push(`nw["name"~"${pattern}",i]["office"]${filterClause};`);
+      statements.push(`nw["shop"]["name"~"${pattern}",i]${filterClause};`);
+      statements.push(`nw["amenity"]["name"~"${pattern}",i]${filterClause};`);
+      statements.push(`nw["office"]["name"~"${pattern}",i]${filterClause};`);
     }
 
     const selectors: OsmTagSelector[] = [];
@@ -789,8 +849,8 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
 
     for (const kw of customCategoryKeywords.slice(0, 3)) {
       const pattern = kw.replace(/\s+/g, '.*');
-      statements.push(`nw["name"~"${pattern}",i]["shop"]${filterClause};`);
-      statements.push(`nw["name"~"${pattern}",i]["amenity"]${filterClause};`);
+      statements.push(`nw["shop"]["name"~"${pattern}",i]${filterClause};`);
+      statements.push(`nw["amenity"]["name"~"${pattern}",i]${filterClause};`);
     }
 
     if (selectors.length === 0 && statements.length === 0) {
@@ -818,7 +878,7 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
 
     const safeLimit = Math.min(180, Math.max(1, Math.trunc(limit)));
     return [
-      '[out:json][timeout:15][maxsize:10485760];',
+      `[out:json][timeout:15][maxsize:${OVERPASS_MAXSIZE_BYTES}];`,
       '(',
       ...statements.map((s) => `  ${s}`),
       ');',
@@ -891,12 +951,28 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
   private async fetchFromOverpassEndpoint(
     endpointUrl: string,
     overpassQl: string,
+    overallDeadlineMs?: number,
   ): Promise<OverpassResponse> {
+    const minRequiredBudgetMs = Math.min(250, Math.max(25, Math.floor(this.timeoutMs / 4)));
+    let effectiveTimeoutMs = this.timeoutMs;
+    if (overallDeadlineMs !== undefined) {
+      const remainingMs = overallDeadlineMs - Date.now();
+      if (remainingMs < minRequiredBudgetMs) {
+        throw new OsmUpstreamError(
+          'OSM_TIMEOUT',
+          'Overpass API execution budget expired before starting upstream request.',
+          false,
+          { category: 'budget_expired' },
+        );
+      }
+      effectiveTimeoutMs = Math.max(1, Math.min(this.timeoutMs, remainingMs));
+    }
+
     let response: Response;
     try {
       response = await fetch(endpointUrl, {
         method: 'POST',
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: AbortSignal.timeout(effectiveTimeoutMs),
         headers: {
           'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
           Accept: 'application/json',
@@ -905,7 +981,7 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
         body: new URLSearchParams({ data: overpassQl }).toString(),
       });
     } catch (err) {
-      throw classifyFetchError(err, this.timeoutMs);
+      throw classifyFetchError(err, effectiveTimeoutMs);
     }
 
     const contentType = (response.headers.get('content-type') || '').toLowerCase();
@@ -940,7 +1016,7 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
         // Preserve non-retryable 4xx classification even if reading its error body fails
         rawText = '';
       } else {
-        throw classifyFetchError(err, this.timeoutMs, response.status);
+        throw classifyFetchError(err, effectiveTimeoutMs, response.status);
       }
     }
 
@@ -959,6 +1035,18 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
     if (!response.ok) {
       const extracted = contentType.includes('html') ? extractHtmlErrorMessage(rawText) : null;
       const sanitizedExtracted = extracted ? sanitizeErrorText(extracted) : null;
+      if (isMemoryLimitText(sanitizedExtracted || rawText)) {
+        throw new OsmUpstreamError(
+          'OSM_MEMORY_EXCEEDED',
+          'Overpass API ran out of memory for this geographic area. Zoom in closer or filter by business category.',
+          false,
+          {
+            category: 'memory_exceeded',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedExtracted ?? undefined,
+          },
+        );
+      }
       throw new OsmUpstreamError(
         isPermanentClientError ? 'OSM_CLIENT_ERROR' : 'OSM_UPSTREAM_ERROR',
         sanitizedExtracted
@@ -977,6 +1065,18 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
     if (looksHtml) {
       const extracted = extractHtmlErrorMessage(rawText);
       const sanitizedExtracted = extracted ? sanitizeErrorText(extracted) : null;
+      if (isMemoryLimitText(sanitizedExtracted || rawText)) {
+        throw new OsmUpstreamError(
+          'OSM_MEMORY_EXCEEDED',
+          'Overpass API ran out of memory for this geographic area. Zoom in closer or filter by business category.',
+          false,
+          {
+            category: 'memory_exceeded',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedExtracted ?? undefined,
+          },
+        );
+      }
       if (sanitizedExtracted && isCapacityText(sanitizedExtracted)) {
         throw new OsmUpstreamError(
           'OSM_OVERPASS_BUSY',
@@ -1015,10 +1115,65 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       );
     }
 
+    const trimmedBody = rawText.trimStart();
+    const looksJson =
+      contentType.includes('json') || trimmedBody.startsWith('{') || trimmedBody.startsWith('[');
+    if (!looksJson) {
+      const sanitizedPlain = sanitizeErrorText(rawText);
+      if (isMemoryLimitText(sanitizedPlain || rawText)) {
+        throw new OsmUpstreamError(
+          'OSM_MEMORY_EXCEEDED',
+          'Overpass API ran out of memory for this geographic area. Zoom in closer or filter by business category.',
+          false,
+          {
+            category: 'memory_exceeded',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedPlain || undefined,
+          },
+        );
+      }
+      if (sanitizedPlain && isCapacityText(sanitizedPlain)) {
+        throw new OsmUpstreamError(
+          'OSM_OVERPASS_BUSY',
+          `Overpass API is at capacity: ${sanitizedPlain}. Wait before retrying.`,
+          true,
+          {
+            category: 'upstream_busy',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedPlain,
+          },
+        );
+      }
+      if (sanitizedPlain && /timed out|timeout/i.test(sanitizedPlain)) {
+        throw new OsmUpstreamError(
+          'OSM_TIMEOUT',
+          `Overpass API timed out: ${sanitizedPlain}`,
+          true,
+          {
+            category: 'upstream_timeout',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedPlain,
+          },
+        );
+      }
+    }
+
     let payload: OverpassResponse;
     try {
       payload = JSON.parse(rawText) as OverpassResponse;
     } catch {
+      if (isMemoryLimitText(rawText)) {
+        throw new OsmUpstreamError(
+          'OSM_MEMORY_EXCEEDED',
+          'Overpass API ran out of memory for this geographic area. Zoom in closer or filter by business category.',
+          false,
+          {
+            category: 'memory_exceeded',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizeErrorText(rawText) || undefined,
+          },
+        );
+      }
       throw new OsmUpstreamError(
         'OSM_INVALID_RESPONSE',
         'Overpass API returned a malformed or non-JSON payload.',
@@ -1027,8 +1182,20 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       );
     }
 
-    if (payload.remark && /error|timed out|timeout/i.test(payload.remark)) {
+    if (payload.remark && /error|timed out|timeout|memory|maxsize/i.test(payload.remark)) {
       const sanitizedRemark = sanitizeErrorText(payload.remark);
+      if (isMemoryLimitText(sanitizedRemark)) {
+        throw new OsmUpstreamError(
+          'OSM_MEMORY_EXCEEDED',
+          'Overpass API ran out of memory for this geographic area. Zoom in closer or select specific categories.',
+          false,
+          {
+            category: 'remark_memory_exceeded',
+            httpStatus: response.status,
+            sanitizedMessage: sanitizedRemark,
+          },
+        );
+      }
       const code = /timed out|timeout/i.test(sanitizedRemark)
         ? 'OSM_TIMEOUT'
         : isCapacityText(sanitizedRemark)
@@ -1050,17 +1217,33 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
     return payload;
   }
 
-  private async executeOverpassWithOptionalFallback(overpassQl: string): Promise<{
+  private async executeOverpassWithOptionalFallback(
+    overpassQl: string,
+    allowFallback = true,
+    overallDeadlineMs?: number,
+  ): Promise<{
     payload: OverpassResponse;
     fallbackUsed: boolean;
   }> {
+    const minRequiredBudgetMs = Math.min(250, Math.max(25, Math.floor(this.timeoutMs / 4)));
     try {
-      const payload = await this.fetchFromOverpassEndpoint(this.overpassApiUrl, overpassQl);
+      const payload = await this.fetchFromOverpassEndpoint(
+        this.overpassApiUrl,
+        overpassQl,
+        overallDeadlineMs,
+      );
       return { payload, fallbackUsed: false };
     } catch (primaryErr) {
       const isRetryable =
         primaryErr instanceof OsmUpstreamError ? primaryErr.retryable : true;
-      const shouldAttemptFallback = Boolean(this.overpassFallbackUrl) && isRetryable;
+      const hasBudgetForFallback =
+        overallDeadlineMs === undefined ||
+        overallDeadlineMs - Date.now() >= minRequiredBudgetMs;
+      const shouldAttemptFallback =
+        allowFallback &&
+        Boolean(this.overpassFallbackUrl) &&
+        isRetryable &&
+        hasBudgetForFallback;
       logOverpassEndpointFailure(this.overpassApiUrl, primaryErr, shouldAttemptFallback, 'primary');
 
       if (!shouldAttemptFallback) {
@@ -1069,7 +1252,11 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
 
       // At most ONE controlled fallback attempt per request for transient/upstream failures
       try {
-        const payload = await this.fetchFromOverpassEndpoint(this.overpassFallbackUrl, overpassQl);
+        const payload = await this.fetchFromOverpassEndpoint(
+          this.overpassFallbackUrl,
+          overpassQl,
+          overallDeadlineMs,
+        );
         return { payload, fallbackUsed: true };
       } catch (fallbackErr) {
         logOverpassEndpointFailure(this.overpassFallbackUrl, fallbackErr, true, 'fallback');
@@ -1174,38 +1361,87 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
     const countryCtx = (input.country || 'India').trim().toLowerCase();
     const cacheKey = `${area.cacheGeoKey}|ctx:${countryCtx}/${stateCtx}/${cityCtx}/${localityCtx}|cats:${categories.join(',')}|q:${customQuery}|limit:${limit}`;
 
-    const cached = this.responseCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
+    const overallBudgetMs = Math.min(
+      MAX_TOTAL_EXECUTION_BUDGET_MS,
+      Math.max(this.timeoutMs, Math.round(this.timeoutMs * 1.67)),
+    );
+    const overallDeadlineMs = Date.now() + overallBudgetMs;
+    const minRequiredBudgetMs = Math.min(250, Math.max(25, Math.floor(this.timeoutMs / 4)));
+
+    const formatResultResponse = (
+      result: {
+        candidates: OsmDiscoveryCandidate[];
+        queryAreaDescription: string;
+        fallbackUsed: boolean;
+        partialResults: boolean;
+        incompleteCoverage: boolean;
+        tilesExpected: number;
+        tilesAttempted: number;
+        tilesSucceeded: number;
+        tilesSkipped: number;
+        incompleteReason?: string;
+      },
+      cacheHit: boolean,
+    ): OsmDiscoverResponse => {
+      const suffixParts: string[] = [];
+      if (result.fallbackUsed) suffixParts.push('via fallback endpoint');
+      if (result.partialResults) {
+        const skippedDetail =
+          result.tilesSkipped > 0 ? `, ${result.tilesSkipped} skipped` : '';
+        suffixParts.push(
+          `partial coverage: ${result.tilesSucceeded}/${result.tilesExpected} map tiles succeeded${skippedDetail}`,
+        );
+      }
+      const suffix = suffixParts.length > 0 ? ` (${suffixParts.join('; ')})` : '';
+      const coverageNoteSuffix = result.incompleteCoverage
+        ? ` Partial area coverage (${result.tilesSucceeded}/${result.tilesExpected} tiles queried${result.incompleteReason ? ` — ${result.incompleteReason}` : ''}); zoom in closer for complete results.`
+        : '';
+
       return {
         ok: true,
         configured: true,
-        statusMessage: `Loaded ${cached.candidates.length} OpenStreetMap POI(s) for ${cached.queryAreaDescription} (cached preview)`,
+        statusMessage: cacheHit
+          ? `Loaded ${result.candidates.length} OpenStreetMap POI(s) for ${result.queryAreaDescription} (cached preview)`
+          : `Fetched ${result.candidates.length} OpenStreetMap POI(s) for ${result.queryAreaDescription}${suffix}`,
         attribution: OSM_ATTRIBUTION,
         license: OSM_LICENSE,
-        coverageDisclosure: OSM_COVERAGE_DISCLOSURE,
-        cacheHit: true,
-        fallbackUsed: false,
-        queryAreaDescription: cached.queryAreaDescription,
-        candidates: cached.candidates,
+        coverageDisclosure: `${OSM_COVERAGE_DISCLOSURE}${coverageNoteSuffix}`,
+        cacheHit,
+        fallbackUsed: result.fallbackUsed,
+        partialResults: result.partialResults,
+        incompleteCoverage: result.incompleteCoverage,
+        tilesExpected: result.tilesExpected,
+        tilesAttempted: result.tilesAttempted,
+        tilesSucceeded: result.tilesSucceeded,
+        tilesSkipped: result.tilesSkipped,
+        queryAreaDescription: result.queryAreaDescription,
+        candidates: result.candidates,
       };
+    };
+
+    const cached = this.responseCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return formatResultResponse(
+        {
+          candidates: cached.candidates,
+          queryAreaDescription: cached.queryAreaDescription,
+          fallbackUsed: false,
+          partialResults: Boolean(cached.partialResults),
+          incompleteCoverage: Boolean(cached.incompleteCoverage),
+          tilesExpected: cached.tilesExpected ?? 1,
+          tilesAttempted: cached.tilesAttempted ?? 1,
+          tilesSucceeded: cached.tilesSucceeded ?? 1,
+          tilesSkipped: cached.tilesSkipped ?? 0,
+        },
+        true,
+      );
     }
 
     const existingPromise = this.inFlight.get(cacheKey);
     if (existingPromise) {
       try {
         const coalesced = await existingPromise;
-        return {
-          ok: true,
-          configured: true,
-          statusMessage: `Fetched ${coalesced.candidates.length} OpenStreetMap POI(s) for ${coalesced.queryAreaDescription}`,
-          attribution: OSM_ATTRIBUTION,
-          license: OSM_LICENSE,
-          coverageDisclosure: OSM_COVERAGE_DISCLOSURE,
-          cacheHit: false,
-          fallbackUsed: coalesced.fallbackUsed,
-          queryAreaDescription: coalesced.queryAreaDescription,
-          candidates: coalesced.candidates,
-        };
+        return formatResultResponse(coalesced, false);
       } catch (err) {
         return this.mapErrorToResponse(err, area.description);
       }
@@ -1224,18 +1460,13 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       queryLimit,
     );
 
-    const requestPromise = (async () => {
-      const elapsedSinceLast = Date.now() - this.lastUpstreamCallAt;
-      if (this.minRequestIntervalMs > 0 && elapsedSinceLast < this.minRequestIntervalMs) {
-        await new Promise((r) => setTimeout(r, this.minRequestIntervalMs - elapsedSinceLast));
-      }
-      this.lastUpstreamCallAt = Date.now();
-
-      const { payload, fallbackUsed } = await this.executeOverpassWithOptionalFallback(overpassQl);
-
-      const seen = new Set<string>();
-      const scoredCandidates: Array<{ candidate: OsmDiscoveryCandidate; distKm: number }> = [];
-      for (const el of payload.elements ?? []) {
+    const appendElementsFromPayload = (
+      elements: OverpassElement[],
+      seen: Set<string>,
+      scoredCandidates: Array<{ candidate: OsmDiscoveryCandidate; distKm: number }>,
+      stopAtLimit: number | null,
+    ) => {
+      for (const el of elements) {
         const mapped = this.mapElementToCandidate(el, input);
         if (!mapped) continue;
         if (seen.has(mapped.osmIdentifier)) continue;
@@ -1262,7 +1493,173 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
 
         seen.add(mapped.osmIdentifier);
         scoredCandidates.push({ candidate: mapped, distKm });
-        if (!area.radiusFilter && scoredCandidates.length >= limit) break;
+        if (stopAtLimit !== null && scoredCandidates.length >= stopAtLimit) break;
+      }
+    };
+
+    const requestPromise = (async () => {
+      const waitIntervalWithinBudget = async (): Promise<boolean> => {
+        const elapsedSinceLast = Date.now() - this.lastUpstreamCallAt;
+        const waitNeeded =
+          this.minRequestIntervalMs > 0 && elapsedSinceLast < this.minRequestIntervalMs
+            ? this.minRequestIntervalMs - elapsedSinceLast
+            : 0;
+        if (overallDeadlineMs - Date.now() - waitNeeded < minRequiredBudgetMs) {
+          return false;
+        }
+        if (waitNeeded > 0) {
+          await new Promise((r) => setTimeout(r, waitNeeded));
+        }
+        this.lastUpstreamCallAt = Date.now();
+        return overallDeadlineMs - Date.now() >= minRequiredBudgetMs;
+      };
+
+      const seen = new Set<string>();
+      const scoredCandidates: Array<{ candidate: OsmDiscoveryCandidate; distKm: number }> = [];
+      let fallbackUsed = false;
+      let partialResults = false;
+      let incompleteCoverage = false;
+      let tilesExpected = 1;
+      let tilesAttempted = 1;
+      let tilesSucceeded = 0;
+      let tilesSkipped = 0;
+      let incompleteReason: string | undefined;
+
+      const hasInitialBudget = await waitIntervalWithinBudget();
+      if (!hasInitialBudget) {
+        throw new OsmUpstreamError(
+          'OSM_TIMEOUT',
+          'Overpass API execution budget expired before starting discovery request.',
+          false,
+          { category: 'budget_expired' },
+        );
+      }
+
+      try {
+        const primaryRes = await this.executeOverpassWithOptionalFallback(
+          overpassQl,
+          true,
+          overallDeadlineMs,
+        );
+        fallbackUsed = primaryRes.fallbackUsed;
+        tilesSucceeded = 1;
+        appendElementsFromPayload(
+          primaryRes.payload.elements ?? [],
+          seen,
+          scoredCandidates,
+          area.radiusFilter ? null : limit,
+        );
+      } catch (primaryErr) {
+        const isMemoryExhausted =
+          primaryErr instanceof OsmUpstreamError && primaryErr.code === 'OSM_MEMORY_EXCEEDED';
+        const spanLat = area.bounds.north - area.bounds.south;
+        const spanLng = area.bounds.east - area.bounds.west;
+        const canSubdivide =
+          isMemoryExhausted &&
+          spanLat >= MIN_SUBDIVIDABLE_SPAN_DEG &&
+          spanLng >= MIN_SUBDIVIDABLE_SPAN_DEG;
+
+        if (!canSubdivide) {
+          throw primaryErr;
+        }
+
+        // Bounded 2x2 non-recursive tile subdivision within the SAME end-to-end 25s execution budget
+        const tiles = subdivideBounds2x2(area.bounds).slice(0, MAX_SUBDIVISION_TILES);
+        const perTileLimit = area.radiusFilter
+          ? Math.min(60, Math.max(20, limit))
+          : Math.min(60, Math.max(15, Math.ceil(queryLimit / 2)));
+
+        tilesExpected = tiles.length;
+        tilesAttempted = 0;
+        tilesSucceeded = 0;
+        let fallbackBudgetRemaining = 1;
+        let stoppedDueToBudget = false;
+        let stoppedDueToLimit = false;
+        let lastTileErr: unknown = primaryErr;
+
+        for (const tileBounds of tiles) {
+          // For rectangular bounds queries, stop early if result limit is reached,
+          // while still marking remaining tiles as skipped / incomplete coverage.
+          // For radius searches, collect across available quadrants so nearer center POIs in later tiles are not missed.
+          if (!area.radiusFilter && scoredCandidates.length >= limit) {
+            stoppedDueToLimit = true;
+            break;
+          }
+
+          const hasTileBudget = await waitIntervalWithinBudget();
+          if (!hasTileBudget) {
+            stoppedDueToBudget = true;
+            break;
+          }
+
+          tilesAttempted += 1;
+
+          const tileClause = `(${tileBounds.south.toFixed(5)},${tileBounds.west.toFixed(5)},${tileBounds.north.toFixed(5)},${tileBounds.east.toFixed(5)})`;
+          const tileQl = this.buildOverpassQuery(
+            tileClause,
+            input.categories ?? [],
+            customQuery,
+            perTileLimit,
+          );
+
+          try {
+            const tileRes = await this.executeOverpassWithOptionalFallback(
+              tileQl,
+              fallbackBudgetRemaining > 0,
+              overallDeadlineMs,
+            );
+            if (tileRes.fallbackUsed) {
+              fallbackBudgetRemaining = 0;
+              fallbackUsed = true;
+            }
+            tilesSucceeded += 1;
+            appendElementsFromPayload(
+              tileRes.payload.elements ?? [],
+              seen,
+              scoredCandidates,
+              area.radiusFilter ? null : limit,
+            );
+          } catch (tileErr) {
+            lastTileErr = tileErr;
+            if (overallDeadlineMs - Date.now() < minRequiredBudgetMs) {
+              stoppedDueToBudget = true;
+              break;
+            }
+          }
+        }
+
+        tilesSkipped = Math.max(0, tilesExpected - tilesAttempted);
+        const hadTileFailure = tilesAttempted > tilesSucceeded;
+        const hadUnqueriedTiles = tilesSkipped > 0;
+
+        if (tilesSucceeded === 0) {
+          throw stoppedDueToBudget && !(lastTileErr instanceof OsmUpstreamError)
+            ? new OsmUpstreamError(
+                'OSM_TIMEOUT',
+                'Overpass discovery execution budget expired before any tile completed.',
+                false,
+                { category: 'budget_expired' },
+              )
+            : lastTileErr;
+        }
+
+        if ((hadTileFailure || stoppedDueToBudget) && scoredCandidates.length === 0) {
+          throw lastTileErr;
+        }
+
+        const isIncomplete = hadTileFailure || hadUnqueriedTiles || stoppedDueToBudget;
+        partialResults = isIncomplete;
+        incompleteCoverage = isIncomplete;
+
+        if (isIncomplete) {
+          const reasons: string[] = [];
+          if (hadTileFailure) reasons.push('some tiles failed');
+          if (stoppedDueToBudget) reasons.push('execution budget expired');
+          if (stoppedDueToLimit && !hadTileFailure && !stoppedDueToBudget) {
+            reasons.push('result limit reached before querying all tiles');
+          }
+          incompleteReason = reasons.join(' and ') || 'incomplete tile coverage';
+        }
       }
 
       if (area.radiusFilter) {
@@ -1270,31 +1667,39 @@ export class OsmOverpassAdapter implements DiscoverySourceAdapter {
       }
       const candidates = scoredCandidates.slice(0, limit).map((item) => item.candidate);
 
-      this.setCache(cacheKey, {
-        expiresAt: Date.now() + this.cacheTtlMs,
+      if (!partialResults && !incompleteCoverage) {
+        this.setCache(cacheKey, {
+          expiresAt: Date.now() + this.cacheTtlMs,
+          candidates,
+          queryAreaDescription: area.description,
+          partialResults: false,
+          incompleteCoverage: false,
+          tilesExpected,
+          tilesAttempted,
+          tilesSucceeded,
+          tilesSkipped,
+        });
+      }
+
+      return {
         candidates,
         queryAreaDescription: area.description,
-      });
-
-      return { candidates, queryAreaDescription: area.description, fallbackUsed };
+        fallbackUsed,
+        partialResults,
+        incompleteCoverage,
+        tilesExpected,
+        tilesAttempted,
+        tilesSucceeded,
+        tilesSkipped,
+        incompleteReason,
+      };
     })();
 
     this.inFlight.set(cacheKey, requestPromise);
 
     try {
       const result = await requestPromise;
-      return {
-        ok: true,
-        configured: true,
-        statusMessage: `Fetched ${result.candidates.length} OpenStreetMap POI(s) for ${result.queryAreaDescription}${result.fallbackUsed ? ' (via fallback endpoint)' : ''}`,
-        attribution: OSM_ATTRIBUTION,
-        license: OSM_LICENSE,
-        coverageDisclosure: OSM_COVERAGE_DISCLOSURE,
-        cacheHit: false,
-        fallbackUsed: result.fallbackUsed,
-        queryAreaDescription: result.queryAreaDescription,
-        candidates: result.candidates,
-      };
+      return formatResultResponse(result, false);
     } catch (err) {
       return this.mapErrorToResponse(err, area.description);
     } finally {

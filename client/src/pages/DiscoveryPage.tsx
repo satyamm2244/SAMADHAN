@@ -72,6 +72,7 @@ export function DiscoveryPage() {
   const [osmCoverageNote, setOsmCoverageNote] = useState<string>('');
   const [osmAreaDescription, setOsmAreaDescription] = useState<string>('');
   const [osmCacheHit, setOsmCacheHit] = useState<boolean>(false);
+  const [osmPartialResults, setOsmPartialResults] = useState<boolean>(false);
   const [discoveringOsm, setDiscoveringOsm] = useState(false);
   const [osmError, setOsmError] = useState<string | null>(null);
   const [mapBounds, setMapBounds] = useState<MapViewportBounds | null>(null);
@@ -334,6 +335,7 @@ export function DiscoveryPage() {
 
   async function handleOsmSearch(options: { useMapBounds?: boolean } = {}) {
     setOsmError(null);
+    setOsmPartialResults(false);
     setDiscoveringOsm(true);
     try {
       const targetCity = selectedCities[0] || 'Bengaluru';
@@ -369,6 +371,7 @@ export function DiscoveryPage() {
       setOsmCoverageNote(res.coverageDisclosure);
       setOsmAreaDescription(res.queryAreaDescription);
       setOsmCacheHit(res.cacheHit);
+      setOsmPartialResults(Boolean(res.partialResults || res.incompleteCoverage));
 
       const items: LiveOsmCandidate[] = res.candidates.map((c) => ({
         ...c,
@@ -387,6 +390,7 @@ export function DiscoveryPage() {
       const message =
         err instanceof ApiError ? err.message : 'OpenStreetMap discovery failed';
       setLiveOsmCandidates([]);
+      setOsmPartialResults(false);
       setOsmError(message);
       notify(message, 'error');
     } finally {
@@ -961,6 +965,11 @@ export function DiscoveryPage() {
                 <div>
                   <p className="text-[10px] font-bold uppercase tracking-[0.14em] text-[#01472e]">
                     OpenStreetMap Temporary Discovery Preview · {osmAttribution} (ODbL-1.0)
+                    {osmPartialResults && (
+                      <span className="ml-2 rounded-full bg-[#7c2d12] px-2 py-0.5 text-[9px] text-[#fefae0]">
+                        Partial Coverage
+                      </span>
+                    )}
                   </p>
                   <p className="text-[11px] text-[#01472e]/80">
                     Display-only preview{osmAreaDescription ? ` (${osmAreaDescription})` : ''}{' '}
@@ -973,7 +982,10 @@ export function DiscoveryPage() {
                 <Button
                   size="sm"
                   variant="outline"
-                  onClick={() => setLiveOsmCandidates([])}
+                  onClick={() => {
+                    setLiveOsmCandidates([]);
+                    setOsmPartialResults(false);
+                  }}
                 >
                   Clear OSM Preview
                 </Button>

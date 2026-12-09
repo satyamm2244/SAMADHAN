@@ -164,6 +164,13 @@ export const api = {
       license: 'ODbL-1.0';
       coverageDisclosure: string;
       cacheHit: boolean;
+      fallbackUsed?: boolean;
+      partialResults?: boolean;
+      incompleteCoverage?: boolean;
+      tilesExpected?: number | null;
+      tilesAttempted?: number | null;
+      tilesSucceeded?: number | null;
+      tilesSkipped?: number | null;
       queryAreaDescription: string;
       duplicatesFound: number;
       candidates: OsmDiscoveryCandidate[];

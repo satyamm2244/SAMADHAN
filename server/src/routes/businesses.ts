@@ -125,7 +125,8 @@ export function createBusinessesRouter(
           const statusCode =
             result.errorCode === 'OSM_RATE_LIMITED'
               ? 429
-              : result.errorCode === 'OSM_OVERPASS_BUSY'
+              : result.errorCode === 'OSM_OVERPASS_BUSY' ||
+                  result.errorCode === 'OSM_MEMORY_EXCEEDED'
                 ? 503
                 : result.errorCode === 'OSM_TIMEOUT'
                   ? 504
@@ -187,6 +188,12 @@ export function createBusinessesRouter(
           coverageDisclosure: result.coverageDisclosure,
           cacheHit: result.cacheHit,
           fallbackUsed: Boolean(result.fallbackUsed),
+          partialResults: Boolean(result.partialResults),
+          incompleteCoverage: Boolean(result.incompleteCoverage),
+          tilesExpected: result.tilesExpected ?? null,
+          tilesAttempted: result.tilesAttempted ?? null,
+          tilesSucceeded: result.tilesSucceeded ?? null,
+          tilesSkipped: result.tilesSkipped ?? null,
           queryAreaDescription: result.queryAreaDescription,
           duplicatesFound,
           candidates: enrichedCandidates,

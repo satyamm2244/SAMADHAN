@@ -795,4 +795,86 @@ describe('SAMADHAN Frontend & Navigation Utilities', () => {
       localStorage.removeItem('samadhan_token');
     }
   });
+
+  it('displays Partial Coverage indicator when adaptive OSM subdivision returns partial tile results', async () => {
+    vi.stubEnv('VITE_GOOGLE_MAPS_API_KEY', '');
+
+    vi.spyOn(api, 'getCategories').mockResolvedValue({
+      categories: [
+        { id: 'cat_1', name: 'Restaurants & Cafes', slug: 'restaurants-cafes', isCustom: false },
+      ],
+    });
+    vi.spyOn(api, 'searchBusinesses').mockResolvedValue({
+      items: [],
+      pagination: { page: 1, pageSize: 20, total: 0, totalPages: 1 },
+      coverageDisclosure: 'Non-exhaustive CRM index.',
+    });
+    vi.spyOn(api, 'discoverOsm').mockResolvedValueOnce({
+      configured: true,
+      persistedToCrm: false,
+      retentionPolicy: 'Display-only ODbL preview.',
+      statusMessage:
+        'Fetched 1 OpenStreetMap POI(s) for map bounds (partial coverage: 2/4 map tiles succeeded)',
+      attribution: '© OpenStreetMap contributors',
+      license: 'ODbL-1.0',
+      coverageDisclosure:
+        'Overpass memory limits prevented full area completion (2/4 tiles loaded); zoom in closer for complete coverage.',
+      cacheHit: false,
+      partialResults: true,
+      incompleteCoverage: true,
+      tilesAttempted: 4,
+      tilesSucceeded: 2,
+      queryAreaDescription: 'map bounds',
+      duplicatesFound: 0,
+      candidates: [
+        {
+          osmType: 'node',
+          osmId: 8801,
+          osmIdentifier: 'node/8801',
+          name: 'Partial Coverage Bistro',
+          category: 'Restaurants & Cafes',
+          osmTags: { amenity: 'restaurant' },
+          address: '88 Lavelle Road, Bengaluru',
+          locality: 'Central',
+          city: 'Bengaluru',
+          state: 'Karnataka',
+          country: 'India',
+          latitude: 12.9716,
+          longitude: 77.5946,
+          coordinatesVerified: true,
+          phone: null,
+          email: null,
+          website: null,
+          sourceReferenceUrl: 'https://www.openstreetmap.org/node/8801',
+          attribution: '© OpenStreetMap contributors',
+          license: 'ODbL-1.0',
+          displayOnly: true,
+          alreadyInCrm: false,
+          existingBusinessId: null,
+          duplicateReason: null,
+        },
+      ],
+    });
+
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ToastProvider>
+            <DiscoveryPage />
+          </ToastProvider>
+        </AuthProvider>
+      </MemoryRouter>,
+    );
+
+    const osmBtn = await screen.findByRole('button', { name: /Discover via OpenStreetMap/i });
+    fireEvent.click(osmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('Partial Coverage')).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/Overpass memory limits prevented full area completion/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('Partial Coverage Bistro').length).toBeGreaterThanOrEqual(1);
+  });
 });
